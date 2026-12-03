@@ -9,6 +9,8 @@ All candidate LLMs are strictly <= 13B parameters.
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field
 
+from backend.architectures.threshold_config import DEFAULT_FUSION_ALPHA
+
 
 # ==========================================
 # Specialized Sub-13B LLM Selection Matrix
@@ -76,7 +78,10 @@ class ImpactedEntity(BaseModel):
     file_path: str
     impact_score: float = Field(..., ge=0.0, le=1.0)
     severity: str = Field("MEDIUM", description="HIGH, MEDIUM, LOW")
+    visibility_action: str = Field("PR_SUMMARY", description="PR_COMMENT, PR_SUMMARY, HIDDEN_LOG")
     impact_type: str = Field(..., description="DIRECT_CALL, INDIRECT_DEPENDENCY, VARIABLE_MUTATION, REST_BOUND, TEST_COVERAGE")
+    graph_score: float = Field(0.0, ge=0.0, le=1.0)
+    vector_score: float = Field(0.0, ge=0.0, le=1.0)
     reasoning_chain: List[str] = Field(default_factory=list)
 
 
@@ -88,7 +93,10 @@ class StaticRAGRequest(BaseModel):
     change_input: CodeChangeInput
     graph_traversal_depth: int = 2
     vector_top_k: int = 5
-    fusion_alpha: float = 0.6  # Weight for graph vs vector
+    fusion_alpha: float = DEFAULT_FUSION_ALPHA  # Data-backed default weight for graph vs vector
+    alpha_mode: str = Field("fixed", description="'fixed' or 'dynamic'")
+    latency_budget_ms: Optional[float] = None
+    ram_budget_mb: Optional[float] = None
 
 
 class StaticRAGResponse(BaseModel):
@@ -102,6 +110,12 @@ class StaticRAGResponse(BaseModel):
     pipeline_stages: List[Dict[str, Any]] = Field(default_factory=list)
     is_live_inference: bool = False
     llm_summary: Optional[str] = None
+    effective_alpha: float = DEFAULT_FUSION_ALPHA
+    alpha_mode: str = "fixed"
+    alpha_rationale: str = ""
+    fallback_triggered: bool = False
+    fallback_reason: Optional[str] = None
+    ci_gate_decision: Optional[Dict[str, Any]] = None
 
 
 # ==========================================
@@ -113,6 +127,9 @@ class HybridAnalysisRequest(BaseModel):
     enable_multi_agent_reasoning: bool = True
     enable_graph_rag: bool = True
     confidence_threshold: float = 0.45
+    alpha_mode: str = Field("fixed", description="'fixed' or 'dynamic'")
+    latency_budget_ms: Optional[float] = None
+    ram_budget_mb: Optional[float] = None
 
 
 class AgentReasoningOutput(BaseModel):
@@ -135,3 +152,6 @@ class HybridAnalysisResponse(BaseModel):
     execution_latency_ms: float
     models_orchestrated: List[str]
     is_live_inference: bool = False
+    fallback_triggered: bool = False
+    fallback_reason: Optional[str] = None
+    ci_gate_decision: Optional[Dict[str, Any]] = None

@@ -12,3 +12,8 @@ node_modules/
 .env
 .env.*
 !.env.example
+
+# REI incremental CI/CD index cache
+.rei_cache/
+rei_report.md
+rei_report.json

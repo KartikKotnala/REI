@@ -183,20 +183,31 @@ All evaluation scenarios are grounded in the active codebase and pinned to versi
   * **3. Local Model Inference Integration [IN-PROGRESS]**:
     * Deploy and integrate local, private LLM inference runtimes (via Ollama, vLLM, or Hugging Face `transformers`) serving OpenAI-compatible endpoints (`http://localhost:11434/v1`).
     * Wire real sub-13B candidate models (`DeepSeek-Coder-1.3B/6.7B`, `Qwen2.5-Coder-1.5B/7B`, `Phi-3-mini-4K-Instruct 3.8B`) directly into the agent reasoning pipelines, replacing synthetic simulation mock outputs.
-  * **4. Live Model Evaluation & Ablation Suite [PLANNED]**:
-    * Execute end-to-end benchmark runs computing real-time Precision, Recall, F1, MRR, MAP, and NDCG@5 metrics with zero artificial multipliers.
-    * Conduct multi-agent ablation studies: quantify the marginal contribution and latency cost of individual agents (Call-Chain vs. Dataflow vs. REST Boundary vs. Consensus Re-ranker) against the baseline Static RAG pipeline.
-  * **5. Real-World Open-Source Target Repository Selection [PLANNED]**:
-    * Evaluate and select production-grade target codebases for real-world impact validation:
+  * **4. Understandable, Action-Oriented Evaluation & Thresholds [PLANNED]**:
+    * **Strip Artificial Score Adjustments**: Remove hardcoded score offsets and multipliers in `backend/evaluation/comprehensive_eval.py` (`+ 0.15`, `+ 0.10`, `max(0.68, ...)`, `max(0.85, ... + 0.35)`, retrieval baseline scalers, `+ 42.5` latency offset) and `/api/eval/benchmark` in `backend/main.py` (`* 1.25`, `* 1.20`, `* 1.30`, `* 1.28`) so reported metrics reflect true model output.
+    * **Compact, Plain-English Metric Set**: Standardize around 5 clear developer-facing metrics:
+      * **Recall@5 / Recall@10**: *"Out of all files actually broken/changed, how many did REI catch in the top K?"*
+      * **Precision@5**: *"Out of the top 5 warnings shown to the developer, how many were real?"* (controls alert fatigue).
+      * **MRR**: *"How high up in the list does the first real impact appear?"*
+      * **End-to-End Query Latency (ms) & Index Time (s)**: *"Is this fast enough for a pre-commit hook or PR check?"*
+      * **Faithfulness (Hallucination Rate)**: *"Did the LLM only reference symbols that actually exist in the parsed AST?"*
+    * **Justified Decision Thresholds & Actions**: Define explicit threshold policies in a central config (with each cutoff documented from benchmark quantiles):
+      * *Impact Score Thresholds (`HIGH` / `MEDIUM` / `LOW`)*: Decide which candidates appear in PR comments vs. hidden logs.
+      * *CI/CD Gate Thresholds*: Warn when `HIGH`-risk downstream/test impacts lack co-changed test files; fail or require review when public API signature breaks exceed confidence threshold.
+      * *Fallback Trigger*: Automatically skip dense/LLM stages and rely on static graph traversal if latency budget or RAM budget is exceeded.
+    * **Multi-Agent Ablation Studies**: Quantify the marginal ranking gain and latency cost of individual agents (Call-Chain vs. Dataflow vs. REST Boundary vs. Consensus Re-ranker) against the baseline Static RAG pipeline.
+  * **5. Automated Real Git Ground-Truth Dataset Generation [PLANNED]**:
+    * Use `GitService.get_commit_history()` and `GitService.get_commit_diff()` (`backend/parser/git_service.py`) to build a reproducible `train` / `validation` / `test` split of 30–50 real historical commits from **`pallets/flask`** plus a second open-source codebase (**`encode/httpx`**), replacing the 4 hardcoded commits in `FLASK_HISTORICAL_COMMITS` (`comprehensive_eval.py`).
+    * Target repositories exercise complementary patterns:
       * **`encode/httpx`**: Asynchronous networking client with deep call graphs, strict type hints, and clean client/transport/auth separation.
       * **`pallets/flask`**: Classic web framework rich in context locals, extension contracts, and dynamic request state mutations.
-    * Extract real historical Pull Requests (PRs) featuring breaking signature changes, field deprecations, and test suite ripple effects to serve as objective ground-truth benchmark datasets.
-  * **6. Hyperparameter, Embedding & Retrieval Experimentation [PLANNED]**:
-    * **LLM Selection Comparison**: Benchmarking impact reasoning fidelity across DeepSeek-Coder, Qwen2.5-Coder, Mistral-7B, and Phi-3-mini.
-    * **Top-$K$ & Depth Tuning**: Parameter sweeps across vector retrieval cutoffs ($K \in [3, 5, 10, 20]$) and graph traversal search horizons (depth $D \in [1, 2, 3]$).
-    * **Embedding Techniques**: Comparing sparse lexical search (TF-IDF / BM25) against dense code representations (`Nomic-Embed-Code`, `BGE-Code-v1.5`, `StarCoder2-3B`).
-    * **Chunking Strategies**: Evaluating AST semantic chunking (per function/class boundary) versus fixed-size token chunking with sliding-window overlap.
-    * **Retriever Comparison**: Evaluating Pure Vector RAG vs. Graph-Only Walk vs. Hybrid Graph-Vector Alpha Fusion ($\alpha \in [0.0, 1.0]$).
+  * **6. Dynamic & Empirically Tuned Fusion Weight ($\alpha$) & Retrieval Experimentation [PLANNED]**:
+    * **Normalize Graph & Vector Sub-Scores**: Ensure graph proximity scores and vector similarity scores in `REIArchitectureSimulator.run_static_rag()` (`backend/architectures/simulator.py`) are on a comparable $[0, 1]$ scale before fusion so $\alpha$ behaves predictably.
+    * **Grid Sweep Over $\alpha \in [0.0, 1.0]$**: Evaluate every $\alpha$ in increments of `0.05` or `0.1` (`0.0, 0.05, ..., 1.0`) on the `validation` commit dataset, recording `Recall@5`, `Precision@5`, `F1`, and `MRR`.
+    * **Data-Backed Default $\alpha$**: Select the default $\alpha$ that maximizes the primary objective (e.g., `F1` or `Recall@5` subject to a minimum `Precision@5` floor) and log the full sweep curve so the default is empirically justified rather than arbitrary.
+    * **Context-Aware Dynamic $\alpha$**: Test rule-based or lightweight classifier adjustment of $\alpha$ at runtime—higher $\alpha$ (favor graph) when the target symbol has rich static callers/callees in `DependencyGraphBuilder`, and lower $\alpha$ (favor semantic vector search) when the target symbol is isolated in the graph (e.g., config/schema edits, dynamic Flask proxies, or cross-service boundaries).
+    * **Validate Dynamic vs. Fixed $\alpha$**: Compare dynamic $\alpha$ against the best single static $\alpha$ on the held-out `test` split; keep dynamic $\alpha$ only if it improves ranking quality without hurting latency.
+    * **Model, Top-$K$, Embedding & Chunking Sweeps**: Benchmark DeepSeek-Coder, Qwen2.5-Coder, Mistral-7B, and Phi-3-mini; sweep vector retrieval cutoffs ($K \in [3, 5, 10, 20]$) and graph depth ($D \in [1, 2, 3]$); compare TF-IDF/BM25 vs. dense embeddings (`Nomic-Embed-Code`, `BGE-Code-v1.5`, `StarCoder2-3B`) and AST semantic chunking vs. sliding-window token chunking.
 
 * **Phase 3 (Upcoming: Universal Polyglot Engine & Dynamic Service Discovery)**:
   * **Polyglot Call-Graph Construction**: Extending `DependencyGraphBuilder` to resolve cross-language calls and module definitions across TypeScript/JavaScript, Java, C, and Rust.

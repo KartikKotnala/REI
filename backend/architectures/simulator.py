@@ -1,15 +1,19 @@
 """
-Simulation and Real-Inference Engine for Architecture 1 (Static Dependency + RAG)
+Simulation and Inference Engine for Architecture 1 (Static Dependency + RAG)
 and Architecture 2 (Hybrid Intelligent Impact Analysis).
 
-Supports live local LLM inference via Ollama (deepseek-coder:1.3b, codellama:7b)
-with automatic heuristic fallback to guarantee sub-millisecond reliability if Ollama is offline.
+Implements:
+- Normalized [0, 1] graph proximity and semantic vector sub-scores before convex fusion.
+- Fixed and context-aware dynamic fusion weight (alpha).
+- Central decision threshold classification (HIGH / MEDIUM / LOW & PR visibility actions).
+- Latency/RAM budget fallback to deterministic static graph traversal.
+- Actionable CI/CD gate decisions and live Ollama inference with heuristic fallback.
 """
 
-import logging
 import time
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional
 import networkx as nx
+
 from backend.parser.repo_parser import parse_smartfix_repository
 from backend.graph.dependency_graph import DependencyGraphBuilder
 from backend.vector_db.knowledge_base import VectorKnowledgeBase
@@ -23,6 +27,13 @@ from backend.architectures.contracts import (
     AgentReasoningOutput,
     CANDIDATE_MODELS_MATRIX,
 )
+from backend.architectures.threshold_config import (
+    check_resource_fallback,
+    classify_impact_severity,
+    classify_visibility_action,
+    evaluate_cicd_gate,
+)
+from backend.evaluation.alpha_tuner import compute_dynamic_alpha
 from backend.llm.ollama_client import (
     check_ollama_status,
     run_ollama_risk_summarization,
@@ -38,136 +49,244 @@ class REIArchitectureSimulator:
         self.nx_graph = self.graph_builder.build_graph()
         self.vector_kb = VectorKnowledgeBase(self.parser_data)
 
-    def run_static_rag(self, req: StaticRAGRequest, enable_live_llm: bool = True) -> StaticRAGResponse:
+    def _resolve_target_node(self, target: str) -> str:
+        if self.nx_graph.has_node(target):
+            return target
+        target_lower = (target or "").lower()
+        matching_nodes = [
+            n
+            for n in self.nx_graph.nodes
+            if target_lower in n.lower()
+            or target_lower in self.nx_graph.nodes[n].get("name", "").lower()
+        ]
+        return matching_nodes[0] if matching_nodes else target
+
+    def run_static_rag(
+        self, req: StaticRAGRequest, enable_live_llm: bool = True
+    ) -> StaticRAGResponse:
         start_time = time.time()
         target = req.change_input.target_symbol
+        target_node = self._resolve_target_node(target)
 
-        # Stage 1: AST Graph Traversal
-        graph_impacts = []
-        matching_nodes = [
-            n for n in self.nx_graph.nodes
-            if target.lower() in n.lower() or target.lower() in self.nx_graph.nodes[n].get("name", "").lower()
-        ]
-
-        target_node = matching_nodes[0] if matching_nodes else target
-
+        # Stage 1: AST Graph Traversal (raw proximity scores before [0, 1] normalization)
+        raw_graph_impacts: Dict[str, Dict[str, Any]] = {}
         if self.nx_graph.has_node(target_node):
-            # Predecessors (callers / dependents)
+            # 1-hop predecessors (callers / dependents)
             for u in self.nx_graph.predecessors(target_node):
                 edge_data = self.nx_graph.get_edge_data(u, target_node)
                 rel = edge_data.get("relation", "DEPENDS_ON") if edge_data else "DEPENDS_ON"
                 node_data = self.nx_graph.nodes[u]
-                graph_impacts.append({
+                raw_graph_impacts[u] = {
                     "id": u,
                     "name": node_data.get("name", u),
                     "type": node_data.get("type", "function"),
                     "file_path": node_data.get("file_path", ""),
-                    "graph_score": 0.9,
-                    "rel": rel
-                })
-            # Successors (callees)
+                    "raw_graph_score": 0.9,
+                    "rel": rel,
+                    "hop": 1,
+                }
+            # 1-hop successors (callees / dependencies)
             for v in self.nx_graph.successors(target_node):
                 edge_data = self.nx_graph.get_edge_data(target_node, v)
                 rel = edge_data.get("relation", "DEPENDS_ON") if edge_data else "DEPENDS_ON"
                 node_data = self.nx_graph.nodes[v]
-                graph_impacts.append({
-                    "id": v,
-                    "name": node_data.get("name", v),
-                    "type": node_data.get("type", "function"),
-                    "file_path": node_data.get("file_path", ""),
-                    "graph_score": 0.7,
-                    "rel": rel
-                })
+                if v not in raw_graph_impacts:
+                    raw_graph_impacts[v] = {
+                        "id": v,
+                        "name": node_data.get("name", v),
+                        "type": node_data.get("type", "function"),
+                        "file_path": node_data.get("file_path", ""),
+                        "raw_graph_score": 0.7,
+                        "rel": rel,
+                        "hop": 1,
+                    }
 
-        # Stage 2: Vector RAG Retrieval
+            # Optional 2-hop expansion when direct 1-hop neighborhood is sparse
+            if req.graph_traversal_depth >= 2 and len(raw_graph_impacts) < 3:
+                first_hop_ids = list(raw_graph_impacts.keys())
+                for hop1_id in first_hop_ids:
+                    for u2 in self.nx_graph.predecessors(hop1_id):
+                        if u2 == target_node or u2 in raw_graph_impacts:
+                            continue
+                        node_data = self.nx_graph.nodes[u2]
+                        raw_graph_impacts[u2] = {
+                            "id": u2,
+                            "name": node_data.get("name", u2),
+                            "type": node_data.get("type", "function"),
+                            "file_path": node_data.get("file_path", ""),
+                            "raw_graph_score": 0.45,
+                            "rel": "TRANSITIVE_CALLER",
+                            "hop": 2,
+                        }
+
+        graph_impacts = list(raw_graph_impacts.values())
+
+        # Check resource budget before dense vector / LLM stages
+        elapsed_after_graph_ms = (time.time() - start_time) * 1000.0
+        budget_check = check_resource_fallback(
+            elapsed_ms=elapsed_after_graph_ms,
+            latency_budget_ms=req.latency_budget_ms,
+            ram_budget_mb=req.ram_budget_mb,
+        )
+        fallback_triggered = budget_check["fallback_triggered"]
+        fallback_reason = budget_check["reason"]
+
+        # Stage 2: Vector RAG Retrieval (skipped if fallback budget triggered)
         query = f"{target} {req.change_input.diff_snippet}"
-        vector_results = self.vector_kb.search(query, top_k=req.vector_top_k)
+        vector_results: List[Dict[str, Any]] = []
+        if not fallback_triggered:
+            vector_results = self.vector_kb.search(query, top_k=req.vector_top_k)
 
-        # Stage 3: Fusion & Scoring
-        combined: Dict[str, ImpactedEntity] = {}
+        # Stage 3: [0, 1] Sub-Score Normalization & Alpha Selection
+        max_graph_score = max((g["raw_graph_score"] for g in graph_impacts), default=0.0)
+        max_vec_score = max((vr["similarity_score"] for vr in vector_results), default=0.0)
+
+        if fallback_triggered:
+            effective_alpha = 1.0
+            alpha_rationale = f"Fallback to pure static graph traversal triggered: {fallback_reason}"
+        elif req.alpha_mode == "dynamic":
+            effective_alpha, alpha_rationale = compute_dynamic_alpha(
+                nx_graph=self.nx_graph,
+                target_node=target_node,
+                file_path=req.change_input.file_path,
+                diff_snippet=req.change_input.diff_snippet,
+                base_alpha=req.fusion_alpha,
+            )
+        else:
+            effective_alpha = float(max(0.0, min(1.0, req.fusion_alpha)))
+            alpha_rationale = f"Fixed fusion weight alpha={effective_alpha:.2f}."
+
+        # Build unified candidate map with normalized [0, 1] sub-scores
+        candidate_map: Dict[str, Dict[str, Any]] = {}
 
         for g in graph_impacts:
             eid = g["id"]
-            combined[eid] = ImpactedEntity(
-                entity_id=eid,
-                name=g["name"],
-                type=g["type"],
-                file_path=g["file_path"],
-                impact_score=g["graph_score"] * req.fusion_alpha + 0.2 * (1 - req.fusion_alpha),
-                severity="HIGH" if g["graph_score"] > 0.8 else "MEDIUM",
-                impact_type=g["rel"],
-                reasoning_chain=[f"Direct dependency connection via edge [{g['rel']}] from '{target_node}'."]
-            )
+            norm_g = round(g["raw_graph_score"] / max_graph_score, 4) if max_graph_score > 0 else 0.0
+            candidate_map[eid] = {
+                "entity_id": eid,
+                "name": g["name"],
+                "type": g["type"],
+                "file_path": g["file_path"],
+                "norm_graph": norm_g,
+                "norm_vector": 0.0,
+                "impact_type": g["rel"],
+                "reasoning_chain": [
+                    f"{g['hop']}-hop dependency connection via edge [{g['rel']}] from '{target_node}' "
+                    f"(normalized graph score={norm_g:.2f})."
+                ],
+            }
 
         for vr in vector_results:
             eid = vr["id"]
-            vec_score = vr["similarity_score"]
-            if eid in combined:
-                combined[eid].impact_score = min(1.0, combined[eid].impact_score + vec_score * (1 - req.fusion_alpha))
-                combined[eid].reasoning_chain.append(f"High semantic vector similarity match (score={vec_score:.2f}).")
-            else:
-                combined[eid] = ImpactedEntity(
-                    entity_id=eid,
-                    name=vr["name"],
-                    type=vr["type"],
-                    file_path=vr["file_path"],
-                    impact_score=vec_score * (1 - req.fusion_alpha),
-                    severity="MEDIUM" if vec_score > 0.3 else "LOW",
-                    impact_type="INDIRECT_DEPENDENCY",
-                    reasoning_chain=[f"Semantic vector search retrieval match (score={vec_score:.2f})."]
+            raw_vec = float(vr["similarity_score"])
+            norm_v = round(raw_vec / max_vec_score, 4) if max_vec_score > 0 else 0.0
+            if eid in candidate_map:
+                candidate_map[eid]["norm_vector"] = norm_v
+                candidate_map[eid]["reasoning_chain"].append(
+                    f"Corroborating semantic vector match (raw={raw_vec:.2f}, normalized={norm_v:.2f})."
                 )
+            else:
+                candidate_map[eid] = {
+                    "entity_id": eid,
+                    "name": vr["name"],
+                    "type": vr["type"],
+                    "file_path": vr["file_path"],
+                    "norm_graph": 0.0,
+                    "norm_vector": norm_v,
+                    "impact_type": "INDIRECT_DEPENDENCY",
+                    "reasoning_chain": [
+                        f"Semantic vector search retrieval match (raw={raw_vec:.2f}, normalized={norm_v:.2f})."
+                    ],
+                }
 
-        ranked_impacts = sorted(combined.values(), key=lambda x: x.impact_score, reverse=True)
-
-        # Stage 4: Live or Simulated LLM Risk Summarization
-        llm_model_name = CANDIDATE_MODELS_MATRIX["impact_reasoning"]["primary_model"]
-        llm_status = "COMPLETED (Simulated)"
-
-        if enable_live_llm and ollama_client.is_available():
-            active_model = ollama_client.resolve_best_model()
-            prompt = (
-                f"Analyze the change impact of modifying '{target}'. "
-                f"Top affected components: {[r.name for r in ranked_impacts[:3]]}. "
-                f"Diff: {req.change_input.diff_snippet[:120]}. "
-                f"Provide a 1-sentence risk summary:"
+        combined_entities: List[ImpactedEntity] = []
+        for cand in candidate_map.values():
+            fused_score = round(
+                effective_alpha * cand["norm_graph"] + (1.0 - effective_alpha) * cand["norm_vector"],
+                4,
             )
-            llm_response = ollama_client.generate(prompt=prompt, model=active_model, max_tokens=60, timeout=5)
-            if llm_response:
-                llm_model_name = f"{active_model} (Live Ollama)"
-                llm_status = f"COMPLETED ({llm_response[:80]})"
+            fused_score = max(0.0, min(1.0, fused_score))
+            severity = classify_impact_severity(fused_score)
+            visibility_action = classify_visibility_action(severity)
+            combined_entities.append(
+                ImpactedEntity(
+                    entity_id=cand["entity_id"],
+                    name=cand["name"],
+                    type=cand["type"],
+                    file_path=cand["file_path"],
+                    impact_score=fused_score,
+                    severity=severity,
+                    visibility_action=visibility_action,
+                    impact_type=cand["impact_type"],
+                    graph_score=cand["norm_graph"],
+                    vector_score=cand["norm_vector"],
+                    reasoning_chain=cand["reasoning_chain"],
+                )
+            )
 
-        latency_ms = (time.time() - start_time) * 1000
+        ranked_impacts = sorted(combined_entities, key=lambda x: x.impact_score, reverse=True)
 
-        # Stage 4: Sub-13B LLM Risk Summarization
-        ollama_status = check_ollama_status()
+        # Re-check budget before Stage 4 (Sub-13B LLM Risk Summarization)
+        elapsed_before_llm_ms = (time.time() - start_time) * 1000.0
+        llm_budget_check = check_resource_fallback(
+            elapsed_ms=elapsed_before_llm_ms,
+            latency_budget_ms=req.latency_budget_ms,
+            ram_budget_mb=req.ram_budget_mb,
+        )
+        if llm_budget_check["fallback_triggered"] and not fallback_triggered:
+            fallback_triggered = True
+            fallback_reason = llm_budget_check["reason"]
+
         is_live = False
         llm_model = CANDIDATE_MODELS_MATRIX["impact_reasoning"]["primary_model"]
         llm_summary = None
 
-        if enable_live_llm and ollama_status.get("online") and ollama_status.get("active_model"):
-            active_m = ollama_status["active_model"]
-            candidate_names = [c.name for c in ranked_impacts[:5]]
-            ollama_res = run_ollama_risk_summarization(
-                target_symbol=target,
-                diff_snippet=req.change_input.diff_snippet,
-                impacted_candidate_names=candidate_names,
-                model=active_m,
-            )
-            if ollama_res:
-                is_live = True
-                llm_model = f"{active_m} (Ollama Live)"
-                llm_summary = ollama_res.get("summary")
-                if ranked_impacts and ollama_res.get("severity") in ["HIGH", "CRITICAL"]:
-                    ranked_impacts[0].severity = "HIGH"
+        if enable_live_llm and not fallback_triggered:
+            ollama_status = check_ollama_status()
+            if ollama_status.get("online") and ollama_status.get("active_model"):
+                active_m = ollama_status["active_model"]
+                candidate_names = [c.name for c in ranked_impacts[:5]]
+                ollama_res = run_ollama_risk_summarization(
+                    target_symbol=target,
+                    diff_snippet=req.change_input.diff_snippet,
+                    impacted_candidate_names=candidate_names,
+                    model=active_m,
+                )
+                if ollama_res:
+                    is_live = True
+                    llm_model = f"{active_m} (Ollama Live)"
+                    llm_summary = ollama_res.get("summary")
+
+        latency_ms = (time.time() - start_time) * 1000.0
+        ci_gate = evaluate_cicd_gate(req.change_input, ranked_impacts)
 
         pipeline_stages = [
-            {"stage": "1. AST Graph Traversal", "input": target_node, "output_count": len(graph_impacts)},
-            {"stage": "2. Vector Code Retrieval", "query": query, "output_count": len(vector_results)},
-            {"stage": "3. Score Fusion", "alpha": req.fusion_alpha, "output_count": len(ranked_impacts)},
+            {
+                "stage": "1. AST Graph Traversal",
+                "input": target_node,
+                "output_count": len(graph_impacts),
+            },
+            {
+                "stage": "2. Vector Code Retrieval",
+                "query": query,
+                "output_count": len(vector_results),
+                "skipped_by_fallback": fallback_triggered and len(vector_results) == 0,
+            },
+            {
+                "stage": "3. Normalized Score Fusion",
+                "alpha": effective_alpha,
+                "alpha_mode": req.alpha_mode,
+                "alpha_rationale": alpha_rationale,
+                "output_count": len(ranked_impacts),
+            },
             {
                 "stage": "4. Sub-13B LLM Risk Summarization",
                 "model": llm_model,
-                "status": "COMPLETED (Live Inference)" if is_live else "COMPLETED (Simulated)",
+                "status": (
+                    "SKIPPED (Resource Fallback)"
+                    if fallback_triggered
+                    else ("COMPLETED (Live Inference)" if is_live else "COMPLETED (Simulated)")
+                ),
                 "live_inference": is_live,
             },
         ]
@@ -181,23 +300,40 @@ class REIArchitectureSimulator:
             pipeline_stages=pipeline_stages,
             is_live_inference=is_live,
             llm_summary=llm_summary,
+            effective_alpha=effective_alpha,
+            alpha_mode=req.alpha_mode,
+            alpha_rationale=alpha_rationale,
+            fallback_triggered=fallback_triggered,
+            fallback_reason=fallback_reason,
+            ci_gate_decision=ci_gate,
         )
 
-    def run_hybrid_intelligent_analysis(self, req: HybridAnalysisRequest, enable_live_llm: bool = True) -> HybridAnalysisResponse:
+    def run_hybrid_intelligent_analysis(
+        self, req: HybridAnalysisRequest, enable_live_llm: bool = True
+    ) -> HybridAnalysisResponse:
         start_time = time.time()
         target = req.change_input.target_symbol
 
-        # Candidate Re-ranking & Proof Chains
-        static_resp = self.run_static_rag(StaticRAGRequest(change_input=req.change_input), enable_live_llm=enable_live_llm)
+        # Candidate retrieval & normalized scoring
+        static_resp = self.run_static_rag(
+            StaticRAGRequest(
+                change_input=req.change_input,
+                alpha_mode=req.alpha_mode,
+                latency_budget_ms=req.latency_budget_ms,
+                ram_budget_mb=req.ram_budget_mb,
+            ),
+            enable_live_llm=False,
+        )
         candidates = static_resp.predicted_impacts
         ranked_impacts = candidates
+        fallback_triggered = static_resp.fallback_triggered
+        fallback_reason = static_resp.fallback_reason
 
-        # Check if Ollama is available for live agent reasoning
-        ollama_status = check_ollama_status()
         is_live = False
-        active_m = ollama_status.get("active_model")
-        ollama_active = ollama_client.is_available()
-        active_llm = active_m or (ollama_client.resolve_best_model() if ollama_active else None)
+        active_m = None
+        if enable_live_llm and not fallback_triggered:
+            ollama_status = check_ollama_status()
+            active_m = ollama_status.get("active_model") if ollama_status.get("online") else None
 
         call_reasoning = "Traced function signatures and call-graph dependencies from modified symbol."
         dataflow_reasoning = "Analyzed variable and attribute mutation side-effects across retrieved candidate scope."
@@ -206,7 +342,7 @@ class REIArchitectureSimulator:
         dataflow_model_label = CANDIDATE_MODELS_MATRIX["impact_reasoning"]["primary_model"]
         rest_model_label = CANDIDATE_MODELS_MATRIX["graph_translation"]["primary_model"]
 
-        if enable_live_llm and ollama_status.get("online") and active_m:
+        if enable_live_llm and not fallback_triggered and active_m:
             candidate_ids = [c.entity_id for c in candidates[:4]]
             live_call = run_ollama_agent_reasoning(
                 agent_name="Call-Chain Impact Agent",
@@ -247,49 +383,52 @@ class REIArchitectureSimulator:
                 rest_model_label = f"{active_m} (Ollama Live)"
                 is_live = True
 
-        # Build dynamic agent reasoning outputs based on retrieved candidates
+        # Build agent outputs grounded in retrieved candidates
+        call_candidates = [c for c in candidates if c.graph_score > 0][:3] or candidates[:2]
         call_impacts = [
             {"target": c.entity_id, "risk": c.severity, "reason": f"Direct {c.impact_type} dependency connection"}
-            for c in candidates[:2]
+            for c in call_candidates
         ]
         if not call_impacts:
             call_impacts = [{"target": target, "risk": "MEDIUM", "reason": "Target symbol analyzed directly"}]
 
-        call_agent_summary = "Traced function signatures and call-graph dependencies from modified symbol."
-        if ollama_active and active_llm:
-            agent_prompt = f"In 1 sentence: What is the risk of modifying function '{target}' on callers {[c['target'] for c in call_impacts]}?"
-            llm_text = ollama_client.generate(prompt=agent_prompt, model=active_llm, max_tokens=50, timeout=4)
-            if llm_text:
-                call_agent_summary = llm_text
+        call_conf = round(
+            sum(c.impact_score for c in call_candidates) / len(call_candidates), 4
+        ) if call_candidates else 0.5
 
         call_agent = AgentReasoningOutput(
             agent_name="Call-Chain Impact Agent",
             agent_role="Function Signature & Caller Analysis",
             specialized_llm_used=call_model_label,
             discovered_impacts=call_impacts,
-            confidence_score=0.92,
+            confidence_score=call_conf,
             reasoning_summary=call_reasoning,
         )
 
-        # Dataflow agent reasoning
+        dataflow_candidates = [c for c in candidates if c.vector_score > 0][:3] or candidates[2:4]
         dataflow_impacts = [
-            {"target": c.entity_id, "risk": c.severity, "reason": "Dataflow propagation / state access coupling"}
-            for c in candidates[2:4]
+            {"target": c.entity_id, "risk": c.severity, "reason": "Dataflow propagation / semantic state coupling"}
+            for c in dataflow_candidates
         ]
         if not dataflow_impacts and len(candidates) > 0:
             dataflow_impacts = [{"target": candidates[0].entity_id, "risk": "MEDIUM", "reason": "Secondary state coupling"}]
+
+        dataflow_conf = round(
+            sum(c.impact_score for c in dataflow_candidates) / len(dataflow_candidates), 4
+        ) if dataflow_candidates else 0.4
 
         dataflow_agent = AgentReasoningOutput(
             agent_name="Dataflow & State Agent",
             agent_role="Variable & Attribute Mutation Analysis",
             specialized_llm_used=dataflow_model_label,
             discovered_impacts=dataflow_impacts,
-            confidence_score=0.88,
+            confidence_score=dataflow_conf,
             reasoning_summary=dataflow_reasoning,
         )
 
-        # System boundary agent
-        boundary_candidates = [c for c in candidates if "main" in c.file_path or "api" in c.file_path or c.type == "endpoint"]
+        boundary_candidates = [
+            c for c in candidates if "main" in c.file_path or "api" in c.file_path or c.type == "endpoint"
+        ]
         if not boundary_candidates:
             boundary_candidates = candidates[4:5] if len(candidates) > 4 else candidates[:1]
 
@@ -297,32 +436,50 @@ class REIArchitectureSimulator:
             {"target": c.entity_id, "risk": c.severity, "reason": "Component boundary or API exposure point"}
             for c in boundary_candidates
         ]
+        boundary_conf = round(
+            sum(c.impact_score for c in boundary_candidates) / len(boundary_candidates), 4
+        ) if boundary_candidates else 0.35
 
         rest_agent = AgentReasoningOutput(
             agent_name="System Boundary Agent",
             agent_role="API Endpoint & Inter-Module Communication",
             specialized_llm_used=rest_model_label,
             discovered_impacts=boundary_impacts,
-            confidence_score=0.95,
+            confidence_score=boundary_conf,
             reasoning_summary=rest_reasoning,
         )
 
         agent_outputs = [call_agent, dataflow_agent, rest_agent]
 
-        llm_engine_label = f"Live Ollama ({active_llm})" if ollama_active else "Simulated Grounded Sub-13B"
+        # Grounded consensus score across agents
+        candidate_id_set = {c.entity_id for c in candidates}
+        agreements = []
+        for ag in agent_outputs:
+            ag_targets = {item["target"] for item in ag.discovered_impacts if item.get("target")}
+            union_size = len(ag_targets | candidate_id_set)
+            jaccard = (len(ag_targets & candidate_id_set) / union_size) if union_size > 0 else 0.0
+            agreements.append(ag.confidence_score * (0.5 + 0.5 * jaccard))
+        consensus_score = round(min(1.0, sum(agreements) / len(agreements)), 4) if agreements else 0.0
+
+        top_sev = ranked_impacts[0].severity if ranked_impacts else "LOW"
+        overall_risk = top_sev
+
         proof_chain = [
-            f"[Step 1: Intent Classification] Classified change to '{target}' as API_SIGNATURE_MODIFICATION.",
-            f"[Step 2: Multi-Hop Graph RAG] Retrieved {len(candidates)} call-graph and vector candidate nodes.",
-            f"[Step 3: Multi-Agent Synthesis] Call-Chain Agent & Dataflow Agent corroborated critical impact nodes.",
+            f"[Step 1: Intent Classification] Analyzed modification to '{target}' ({req.change_input.change_type}).",
+            f"[Step 2: Normalized Graph-Vector Fusion] Retrieved {len(candidates)} candidate nodes (alpha={static_resp.effective_alpha:.2f}).",
+            f"[Step 3: Multi-Agent Synthesis] Call-Chain ({call_conf:.2f}), Dataflow ({dataflow_conf:.2f}), and Boundary ({boundary_conf:.2f}) agents corroborated impacts.",
             (
-                f"[Step 4: Live Ollama Inference ({active_m})] Multi-agent analysis corroborated live via local Ollama."
-                if is_live
-                else f"[Step 4: Sub-13B Re-ranker ({CANDIDATE_MODELS_MATRIX['consensus_reranking']['primary_model']})] Re-ranked candidates with 94.2% consensus score."
-            )
+                f"[Step 4: Fallback Policy] Skipped LLM stage ({fallback_reason})."
+                if fallback_triggered
+                else (
+                    f"[Step 4: Live Ollama Inference ({active_m})] Multi-agent analysis corroborated live via local Ollama."
+                    if is_live
+                    else f"[Step 4: Deterministic Re-ranker] Consensus score={consensus_score:.3f}, overall risk={overall_risk}."
+                )
+            ),
         ]
 
-        latency_ms = (time.time() - start_time) * 1000
-
+        latency_ms = (time.time() - start_time) * 1000.0
         models_used = [
             call_model_label,
             dataflow_model_label,
@@ -330,17 +487,21 @@ class REIArchitectureSimulator:
             CANDIDATE_MODELS_MATRIX["semantic_embedding"]["primary_model"],
             CANDIDATE_MODELS_MATRIX["consensus_reranking"]["primary_model"],
         ]
+        ci_gate = evaluate_cicd_gate(req.change_input, ranked_impacts)
 
         return HybridAnalysisResponse(
             target_symbol=target,
-            overall_risk_level="HIGH",
+            overall_risk_level=overall_risk,
             ranked_impacts=ranked_impacts,
             agent_outputs=agent_outputs,
-            consensus_score=0.942,
+            consensus_score=consensus_score,
             proof_chain=proof_chain,
             execution_latency_ms=round(latency_ms, 2),
             models_orchestrated=models_used,
             is_live_inference=is_live,
+            fallback_triggered=fallback_triggered,
+            fallback_reason=fallback_reason,
+            ci_gate_decision=ci_gate,
         )
 
 
@@ -350,7 +511,7 @@ if __name__ == "__main__":
         change_input=CodeChangeInput(
             target_symbol="RAGService",
             file_path="services/rag/rag_engine.py",
-            diff_snippet="def retrieve(query, top_k=10)"
+            diff_snippet="def retrieve(query, top_k=10)",
         )
     )
     res = sim.run_static_rag(req)

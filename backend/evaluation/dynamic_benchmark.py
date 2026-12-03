@@ -59,6 +59,50 @@ class DynamicBenchmarkGenerator:
 
         return scenarios[:max_scenarios]
 
+    def generate_split_dataset(
+        self,
+        commits_per_repo: int = 40,
+        additional_repos: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Generates a reproducible train/validation/test split from real Git history
+        of the active repository (plus optional additional repositories), falling back
+        to graph-hub scenarios when the local clone lacks commit history.
+        """
+        from backend.evaluation.git_dataset_builder import GitDatasetBuilder
+
+        builder = GitDatasetBuilder(git_service=self._get_vcs())
+        targets: List[str] = []
+        if self.repo_root and os.path.exists(self.repo_root):
+            targets.append(self.repo_root)
+        if additional_repos:
+            targets.extend(additional_repos)
+
+        dataset = builder.build_multi_repo_dataset(
+            repo_targets=targets or ["pallets/flask", "encode/httpx"],
+            commits_per_repo=commits_per_repo,
+            nx_graph=self.nx_graph,
+        )
+
+        # If shallow clone yielded fewer than 3 commits, supplement with graph hub scenarios
+        if dataset["total_commits"] < 3 and self.nx_graph and len(self.nx_graph.nodes) > 0:
+            hub_scenarios = self._generate_from_graph_hubs(count=9, existing_scenarios=[])
+            existing_all = (
+                dataset["splits"]["train"]
+                + dataset["splits"]["validation"]
+                + dataset["splits"]["test"]
+                + hub_scenarios
+            )
+            splits = builder.split_train_val_test(existing_all)
+            dataset["splits"] = splits
+            dataset["total_commits"] = len(existing_all)
+            dataset["split_counts"] = {k: len(v) for k, v in splits.items()}
+            dataset["supplemented_with_graph_hubs"] = True
+        else:
+            dataset["supplemented_with_graph_hubs"] = False
+
+        return dataset
+
     def _extract_from_git_history(self, max_scenarios: int = 5) -> List[Dict[str, Any]]:
         vcs = self._get_vcs()
         commits = vcs.get_commit_history(self.repo_root, max_count=30)

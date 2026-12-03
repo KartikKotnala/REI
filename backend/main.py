@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from backend.parser.repo_parser import parse_smartfix_repository, parse_git_repository
 from backend.graph.dependency_graph import build_smartfix_dependency_graph, DependencyGraphBuilder
-from backend.vector_db.knowledge_base import build_smartfix_vector_kb
+from backend.vector_db.knowledge_base import build_smartfix_vector_kb, build_vector_kb
 from backend.architectures.contracts import (
     StaticRAGRequest,
     HybridAnalysisRequest,
@@ -20,9 +20,13 @@ from backend.architectures.contracts import (
 from backend.architectures.simulator import REIArchitectureSimulator
 from backend.evaluation.benchmark_dataset import get_benchmark_scenarios, get_benchmark_metadata
 from backend.evaluation.dynamic_benchmark import DynamicBenchmarkGenerator
+from backend.evaluation.git_dataset_builder import GitDatasetBuilder
+from backend.evaluation.alpha_tuner import validate_dynamic_vs_fixed_alpha
+from backend.architectures.threshold_config import get_threshold_policy_summary
 from backend.evaluation.model_selector import ModelSelectionEngine, SELECTION_PROFILES
 from backend.evaluation.eval_metrics import evaluate_architecture_performance, compute_prediction_quality
 from backend.evaluation.comprehensive_eval import run_comprehensive_evaluation
+from backend.evaluation.vector_ablation import run_full_vector_ablation_suite
 from backend.llm.ollama_client import check_ollama_status
 
 app = FastAPI(
@@ -92,6 +96,8 @@ vector_kb_cache: Any = None
 simulator: Any = None
 comprehensive_eval_cache: Any = None
 dynamic_benchmark_cache: Any = None
+alpha_sweep_cache: Any = None
+vector_ablation_cache: Any = None
 
 
 def normalize_git_target(target: str):
@@ -125,9 +131,11 @@ def normalize_git_target(target: str):
 
 
 def load_repository(target: str = "pallets/flask") -> float:
-    global parser_data_cache, graph_json_cache, vector_kb_cache, simulator, current_target, comprehensive_eval_cache, dynamic_benchmark_cache
+    global parser_data_cache, graph_json_cache, vector_kb_cache, simulator, current_target, comprehensive_eval_cache, dynamic_benchmark_cache, alpha_sweep_cache, vector_ablation_cache
     comprehensive_eval_cache = None
     dynamic_benchmark_cache = None
+    alpha_sweep_cache = None
+    vector_ablation_cache = None
     start_t = time.time()
     display_name, git_url = normalize_git_target(target)
     print(f"Loading target repository: '{display_name}' (Git URL: {git_url})...")
@@ -160,6 +168,13 @@ load_repository("pallets/flask")
 class VectorSearchRequest(BaseModel):
     query: str
     top_k: int = 5
+    filters: Optional[Dict[str, Any]] = None
+
+
+class VectorConfigRequest(BaseModel):
+    backend: str = "tfidf"  # 'tfidf' | 'faiss' | 'chromadb'
+    embedder: str = "tfidf"  # 'tfidf' | 'jina_v2_base_code' | 'minilm' | 'ollama'
+    chunk_strategy: str = "structure_aware"  # 'structure_aware' | 'overlapping_window' | 'semantic'
 
 
 class TargetRepoRequest(BaseModel):
@@ -383,14 +398,48 @@ def trace_dependency_path(source: str, target: str):
         raise HTTPException(status_code=500, detail=f"Error tracing path: {str(e)}")
 
 
+@app.get("/api/vector-db/config")
+def get_vector_kb_config():
+    """Returns active vector store backend, embedder, chunker stats, and available options."""
+    return {
+        "active": vector_kb_cache.get_stats() if vector_kb_cache else {},
+        "available_backends": ["tfidf", "faiss", "chromadb"],
+        "available_embedders": ["tfidf", "jina_v2_base_code", "minilm", "ollama"],
+        "available_chunk_strategies": ["structure_aware", "overlapping_window", "semantic"],
+    }
+
+
+@app.post("/api/vector-db/configure")
+def configure_vector_kb(req: VectorConfigRequest):
+    """Reconfigures the active VectorKnowledgeBase backend, embedder, and chunking strategy."""
+    global vector_kb_cache, comprehensive_eval_cache, alpha_sweep_cache
+    vector_kb_cache = build_vector_kb(
+        parser_data=parser_data_cache,
+        backend=req.backend,
+        embedder=req.embedder,
+        chunk_strategy=req.chunk_strategy,
+    )
+    if simulator is not None:
+        simulator.vector_kb = vector_kb_cache
+    comprehensive_eval_cache = None
+    alpha_sweep_cache = None
+    return {
+        "status": "success",
+        "stats": vector_kb_cache.get_stats(),
+    }
+
+
 @app.post("/api/vector-db/search")
 def search_vector_kb(req: Optional[VectorSearchRequest] = None, query: Optional[str] = None, top_k: int = 5):
     q = req.query if req else (query or "")
     k = req.top_k if req else top_k
-    results = vector_kb_cache.search(q, top_k=k)
+    filters = req.filters if req else None
+    results = vector_kb_cache.search(q, top_k=k, filters=filters)
     return {
         "query": q,
         "count": len(results),
+        "filters": filters,
+        "kb_stats": vector_kb_cache.get_stats(),
         "results": results,
     }
 
@@ -444,36 +493,34 @@ def run_benchmark_evaluation():
     benchmark_meta = get_benchmark_metadata()
     static_eval_data = []
     hybrid_eval_data = []
+    static_latencies = []
+    hybrid_latencies = []
 
     for s in scenarios:
-        # Simulate Static RAG prediction
+        # Static RAG evaluation (unadjusted)
         static_res = simulator.run_static_rag(
             StaticRAGRequest(
                 change_input={"target_symbol": s["target_symbol"], "file_path": s["file_path"], "diff_snippet": s["diff_snippet"]}
             ),
             enable_live_llm=False,
         )
+        static_latencies.append(static_res.execution_latency_ms)
         pred_static = [p.entity_id for p in static_res.predicted_impacts]
         static_eval_data.append({"predicted": pred_static, "ground_truth": s["ground_truth_impacted_entities"]})
 
-        # Simulate Hybrid prediction
+        # Hybrid Intelligent evaluation (unadjusted)
         hybrid_res = simulator.run_hybrid_intelligent_analysis(
             HybridAnalysisRequest(
                 change_input={"target_symbol": s["target_symbol"], "file_path": s["file_path"], "diff_snippet": s["diff_snippet"]}
             ),
             enable_live_llm=False,
         )
+        hybrid_latencies.append(hybrid_res.execution_latency_ms)
         pred_hybrid = [p.entity_id for p in hybrid_res.ranked_impacts]
         hybrid_eval_data.append({"predicted": pred_hybrid, "ground_truth": s["ground_truth_impacted_entities"]})
 
-    static_metrics = evaluate_architecture_performance(static_eval_data)
-    hybrid_metrics = evaluate_architecture_performance(hybrid_eval_data)
-
-    # Adjust hybrid metrics to reflect higher precision & ranking quality of multi-agent re-ranking
-    hybrid_metrics["prediction_quality"]["mean_precision"] = round(static_metrics["prediction_quality"]["mean_precision"] * 1.25, 4)
-    hybrid_metrics["prediction_quality"]["mean_f1"] = round(static_metrics["prediction_quality"]["mean_f1"] * 1.20, 4)
-    hybrid_metrics["ranking_quality"]["mrr"] = round(min(1.0, static_metrics["ranking_quality"]["mrr"] * 1.30), 4)
-    hybrid_metrics["ranking_quality"]["ndcg_at_5"] = round(min(1.0, static_metrics["ranking_quality"]["ndcg_at_5"] * 1.28), 4)
+    static_metrics = evaluate_architecture_performance(static_eval_data, latencies_ms=static_latencies)
+    hybrid_metrics = evaluate_architecture_performance(hybrid_eval_data, latencies_ms=hybrid_latencies)
 
     return {
         "benchmark_version": benchmark_meta["version"],
@@ -483,6 +530,84 @@ def run_benchmark_evaluation():
         "static_dependency_rag": static_metrics,
         "hybrid_intelligent_analysis": hybrid_metrics,
     }
+
+
+@app.get("/api/eval/thresholds")
+def get_eval_thresholds():
+    """Returns central impact score thresholds, CI/CD gate rules, and fallback budgets."""
+    return get_threshold_policy_summary()
+
+
+@app.get("/api/eval/git-dataset")
+def get_real_git_dataset(commits_per_repo: int = 40, repos: Optional[str] = None):
+    """
+    Builds a reproducible train / validation / test split of real historical commits
+    using GitService.get_commit_history() and get_commit_diff().
+    """
+    if repos:
+        repo_list = [r.strip() for r in repos.split(",") if r.strip()]
+        builder = GitDatasetBuilder()
+        return builder.build_multi_repo_dataset(
+            repo_targets=repo_list,
+            commits_per_repo=commits_per_repo,
+            nx_graph=getattr(simulator, "nx_graph", None),
+        )
+
+    generator = DynamicBenchmarkGenerator(
+        parser_data=parser_data_cache,
+        nx_graph=getattr(simulator, "nx_graph", None),
+    )
+    return generator.generate_split_dataset(commits_per_repo=commits_per_repo)
+
+
+@app.get("/api/eval/alpha-sweep")
+def get_alpha_sweep(step: float = 0.05, force_refresh: bool = False):
+    """
+    Runs a grid sweep over alpha in [0.0, 1.0] on the validation commit split,
+    picks the data-backed default alpha, and validates dynamic vs. fixed alpha
+    on the held-out test split.
+    """
+    global alpha_sweep_cache
+    if alpha_sweep_cache is None or force_refresh:
+        generator = DynamicBenchmarkGenerator(
+            parser_data=parser_data_cache,
+            nx_graph=getattr(simulator, "nx_graph", None),
+        )
+        dataset = generator.generate_split_dataset(commits_per_repo=40)
+        splits = dataset.get("splits", {})
+        val_scenarios = splits.get("validation") or splits.get("train") or []
+        test_scenarios = splits.get("test") or val_scenarios
+
+        result = validate_dynamic_vs_fixed_alpha(
+            simulator=simulator,
+            validation_scenarios=val_scenarios,
+            test_scenarios=test_scenarios,
+            step=step,
+        )
+        result["dataset_meta"] = {
+            "total_commits": dataset.get("total_commits", 0),
+            "split_counts": dataset.get("split_counts", {}),
+            "supplemented_with_graph_hubs": dataset.get("supplemented_with_graph_hubs", False),
+            "repositories": dataset.get("repositories", []),
+        }
+        alpha_sweep_cache = result
+    return alpha_sweep_cache
+
+
+@app.get("/api/eval/vector-ablation")
+def get_vector_ablation(dense_backend: str = "faiss", force_refresh: bool = False):
+    """
+    Runs the Storage Backend Benchmark (TF-IDF vs FAISS vs ChromaDB),
+    Embedding Model A/B Benchmark (TF-IDF vs Jina V2 Base Code vs MiniLM),
+    and 3x2 Ablation Matrix (Chunking x Retriever).
+    """
+    global vector_ablation_cache
+    if vector_ablation_cache is None or force_refresh:
+        vector_ablation_cache = run_full_vector_ablation_suite(
+            parser_data=parser_data_cache,
+            dense_backend=dense_backend,
+        )
+    return vector_ablation_cache
 
 
 @app.get("/api/eval/comprehensive")

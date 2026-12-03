@@ -1,0 +1,103 @@
+name: REI Change-Impact Check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  impact-analysis:
+    runs-on: ubuntu-latest
+    env:
+      REI_CACHE_DIR: .rei_cache
+      REI_CPU_ONLY: "1"
+
+    steps:
+      - name: Checkout Repository (Full History for Diff & Incremental Index)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set Up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Backend Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pytest
+
+      - name: Restore Cached FAISS / Chroma Vector Index
+        uses: actions/cache@v4
+        with:
+          path: .rei_cache
+          key: rei-index-${{ runner.os }}-${{ github.base_ref }}-${{ github.sha }}
+          restore-keys: |
+            rei-index-${{ runner.os }}-${{ github.base_ref }}-
+            rei-index-${{ runner.os }}-
+
+      - name: Run Headless REI Diff Impact Analysis (Deterministic CPU Mode)
+        id: rei
+        continue-on-error: true
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ vars.REI_ENABLE_OLLAMA }}" = "true" ]; then
+            EXTRA_FLAGS="--live-llm"
+          fi
+          python -m backend.cli analyze \
+            --base "origin/${{ github.base_ref }}" \
+            --head HEAD \
+            --cache-dir .rei_cache \
+            --index-backend faiss \
+            --embedder tfidf \
+            --chunk-strategy structure_aware \
+            --alpha-mode dynamic \
+            --format markdown \
+            --markdown-out rei_report.md \
+            --json-out rei_report.json \
+            --fail-on api-break \
+            $EXTRA_FLAGS
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          cat rei_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post or Update PR Impact Comment
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('rei_report.md')) return;
+            const marker = '<!-- rei-impact-report -->';
+            const body = marker + '\n' + fs.readFileSync('rei_report.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.rest.issues.listComments({ owner, repo, issue_number });
+            const existing = comments.data.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Run Prioritized Recommended Tests
+        if: always()
+        run: |
+          TESTS=$(python -c "import json; d=json.load(open('rei_report.json')); print(' '.join(d.get('recommended_test_files', [])))" 2>/dev/null || true)
+          if [ -n "$TESTS" ]; then
+            echo "Running targeted tests: $TESTS"
+            pytest $TESTS -v
+          else
+            echo "No targeted tests prioritized by REI."
+          fi
+
+      - name: Enforce REI CI/CD Gate Result
+        if: steps.rei.outputs.exit_code != '0'
+        run: |
+          echo "REI CI/CD gate failed with exit code ${{ steps.rei.outputs.exit_code }}"
+          exit ${{ steps.rei.outputs.exit_code }}
+

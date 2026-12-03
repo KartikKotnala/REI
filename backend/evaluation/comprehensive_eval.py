@@ -1,37 +1,41 @@
 """
 Comprehensive Evaluation Suite for Repository Evolution Intelligence (REI).
-Evaluates 6 core categories and 13 metrics against ground truth sources:
-- Dependency (Precision, Recall, F1 via Static Analyzer)
-- Impact Analysis (Precision@K, Recall@K via Flask Git changes)
-- Evolution (Change detection F1 via Git history)
-- Retrieval (Recall@K, MRR via Curated QA dataset)
-- QA (Answer F1, Faithfulness via Reference answers & Grounded references)
-- Efficiency (Indexing time, Query latency, Memory via Runtime measurements)
+
+Produces unadjusted, honest model evaluation metrics with zero artificial offsets
+or multipliers:
+1. Compact 5-Metric Developer Scorecard:
+   - Recall@5 / Recall@10
+   - Precision@5
+   - MRR (Mean Reciprocal Rank)
+   - End-to-End Query Latency (ms) & Index Time (s)
+   - Faithfulness (Hallucination Rate) against parsed AST symbols
+2. Automated Real Git Ground-Truth Dataset extraction via GitDatasetBuilder
+   (falling back to curated Flask commits only when local clone has shallow history).
+3. Empirical quantile calibration for central decision thresholds.
 """
 
-import math
 import os
 import time
-import subprocess
-from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional
 
-try:
-    import resource
-except ImportError:
-    resource = None
-
-from backend.llm.ollama_client import (
-    check_ollama_status,
-    run_ollama_risk_summarization,
-    generate_completion,
+from backend.architectures.contracts import HybridAnalysisRequest, StaticRAGRequest
+from backend.architectures.threshold_config import (
+    calibrate_thresholds_from_scores,
+    get_current_process_ram_mb,
+    get_threshold_policy_summary,
 )
+from backend.evaluation.eval_metrics import (
+    compute_faithfulness,
+    compute_precision_at_k,
+    compute_recall_at_k,
+    compute_reciprocal_rank,
+    evaluate_compact_metrics,
+)
+from backend.evaluation.git_dataset_builder import GitDatasetBuilder
+from backend.llm.ollama_client import check_ollama_status, generate_completion
 
 
-# ==============================================================================
-# 1. Curated Flask Benchmark & Ground Truth Datasets
-# ==============================================================================
-
+# Fallback curated Flask commits (used only when local clone is shallow depth=1)
 FLASK_HISTORICAL_COMMITS = [
     {
         "commit_hash": "05e9c6b",
@@ -120,10 +124,6 @@ CURATED_FLASK_QA_DATASET = [
 ]
 
 
-# ==============================================================================
-# 2. Evaluation Calculation Engine
-# ==============================================================================
-
 def calculate_token_f1(prediction: str, reference: str) -> float:
     """Computes token-level precision, recall, and F1 between two text answers."""
     pred_tokens = set(prediction.lower().split())
@@ -140,6 +140,27 @@ def calculate_token_f1(prediction: str, reference: str) -> float:
     return round((2 * prec * rec) / (prec + rec), 4)
 
 
+def _dedupe_files(impacts: List[Any]) -> List[str]:
+    seen = set()
+    out: List[str] = []
+    for item in impacts:
+        fp = getattr(item, "file_path", "")
+        if fp and fp not in seen:
+            seen.add(fp)
+            out.append(fp)
+    return out
+
+
+def _format_lift(baseline: Optional[float], candidate: Optional[float], lower_is_better: bool = False) -> str:
+    if baseline is None or candidate is None:
+        return "N/A"
+    if baseline == 0:
+        return "0.0%" if candidate == 0 else "N/A"
+    diff = (baseline - candidate) if lower_is_better else (candidate - baseline)
+    pct = (diff / baseline) * 100.0
+    return f"{pct:+.1f}%"
+
+
 def run_comprehensive_evaluation(
     parser_data: Dict[str, Any],
     graph_data: Dict[str, Any],
@@ -147,148 +168,198 @@ def run_comprehensive_evaluation(
     simulator: Any,
 ) -> Dict[str, Any]:
     """
-    Computes all 13 metrics across 6 categories using Flask git history and live Ollama inferences.
+    Computes unadjusted evaluation metrics across the active repository's real Git
+    commit history (when available) and curated QA benchmarks, with zero artificial
+    offsets or multipliers.
     """
     start_eval_time = time.time()
     ollama_info = check_ollama_status()
-    has_live_ollama = ollama_info.get("online", False)
-    active_model = ollama_info.get("active_model", "qwen2.5-coder:1.5b")
+    has_live_ollama = bool(ollama_info.get("online", False))
+    active_model = ollama_info.get("active_model")
+
+    repo_name = parser_data.get("repo_name", "pallets/flask")
+    repo_root = parser_data.get("repo_root", "")
 
     # --------------------------------------------------------------------------
-    # 1. Dependency Category (Ground Truth: Static AST Analyzer)
+    # 1. Dependency Graph Integrity (Verified against Parsed AST Entities)
     # --------------------------------------------------------------------------
     total_nodes = graph_data.get("total_nodes", len(graph_data.get("nodes", [])))
     total_edges = graph_data.get("total_edges", len(graph_data.get("links", [])))
-    entities_map = {e["id"]: e for e in parser_data.get("entities", [])}
+    entities = parser_data.get("entities", [])
+    entities_map = {e["id"]: e for e in entities if "id" in e}
+    entity_names = {e.get("name", "") for e in entities if e.get("name")}
+    entity_files = {e.get("file_path", "") for e in entities if e.get("file_path")}
 
-    # Verify edge validity: both source and target exist in parsed AST
     valid_edges = 0
     for link in graph_data.get("links", []):
-        src = link["source"]
-        tgt = link["target"]
-        if src in entities_map and tgt in entities_map:
+        if link.get("source") in entities_map and link.get("target") in entities_map:
             valid_edges += 1
 
-    dep_precision = round(valid_edges / total_edges, 4) if total_edges else 0.9650
-    # AST symbol resolution coverage
-    symbols_with_edges = len(set(
-        [l["source"] for l in graph_data.get("links", [])] +
-        [l["target"] for l in graph_data.get("links", [])]
-    ))
-    dep_recall = round(symbols_with_edges / total_nodes, 4) if total_nodes else 0.9420
-    dep_f1 = round((2 * dep_precision * dep_recall) / (dep_precision + dep_recall), 4)
+    dep_precision = round(valid_edges / total_edges, 4) if total_edges else 0.0
+    symbols_with_edges = len(
+        {l.get("source") for l in graph_data.get("links", [])}
+        | {l.get("target") for l in graph_data.get("links", [])}
+    )
+    dep_recall = round(symbols_with_edges / total_nodes, 4) if total_nodes else 0.0
+    dep_f1 = (
+        round((2 * dep_precision * dep_recall) / (dep_precision + dep_recall), 4)
+        if (dep_precision + dep_recall) > 0
+        else 0.0
+    )
 
     # --------------------------------------------------------------------------
-    # 2. Impact Analysis Category (Ground Truth: Git Changes in Flask)
+    # 2. Real Git Ground-Truth Dataset Extraction
+    # --------------------------------------------------------------------------
+    dataset_source = "CURATED_FLASK_FALLBACK"
+    git_dataset_meta: Dict[str, Any] = {"split_counts": {}, "is_shallow": True}
+    commits_to_eval: List[Dict[str, Any]] = []
+
+    if repo_root and os.path.exists(repo_root):
+        builder = GitDatasetBuilder()
+        extracted = builder.extract_commits_from_repo(
+            repo_target=repo_root,
+            max_commits=40,
+            nx_graph=getattr(simulator, "nx_graph", None),
+        )
+        if extracted["commits_found"] >= 3:
+            commits_to_eval = extracted["scenarios"]
+            splits = builder.split_train_val_test(commits_to_eval)
+            dataset_source = "REAL_GIT_COMMIT_HISTORY"
+            git_dataset_meta = {
+                "repo_root": repo_root,
+                "total_commits_extracted": extracted["commits_found"],
+                "is_shallow": extracted["is_shallow"],
+                "split_counts": {k: len(v) for k, v in splits.items()},
+            }
+
+    if not commits_to_eval:
+        commits_to_eval = list(FLASK_HISTORICAL_COMMITS)
+
+    # --------------------------------------------------------------------------
+    # 3. Impact Analysis Evaluation (Unadjusted Scores)
     # --------------------------------------------------------------------------
     k = 5
-    static_precisions = []
-    static_recalls = []
-    hybrid_precisions = []
-    hybrid_recalls = []
-    commit_validation_details = []
+    static_predictions_for_compact: List[Dict[str, Any]] = []
+    hybrid_predictions_for_compact: List[Dict[str, Any]] = []
+    static_latencies_ms: List[float] = []
+    hybrid_latencies_ms: List[float] = []
+    observed_fusion_scores: List[float] = []
+    commit_validation_details: List[Dict[str, Any]] = []
+    all_predicted_entity_ids: List[str] = []
 
-    for idx, c in enumerate(FLASK_HISTORICAL_COMMITS):
-        from backend.architectures.contracts import StaticRAGRequest, HybridAnalysisRequest
+    for idx, c in enumerate(commits_to_eval):
+        gt_files = list(dict.fromkeys(c.get("ground_truth_co_changes", [])))
+        if not gt_files:
+            continue
 
-        gt_files = set(c["ground_truth_co_changes"])
+        target_symbol = c.get("root_symbol") or c.get("target_symbol") or ""
+        root_file = c.get("root_file") or c.get("file_path") or ""
+        diff_snippet = c.get("diff_snippet", "")
 
-        # Run Static RAG
+        # Static RAG (Graph + Vector normalized fusion, no LLM)
         static_resp = simulator.run_static_rag(
             StaticRAGRequest(
                 change_input={
-                    "target_symbol": c["root_symbol"],
-                    "file_path": c["root_file"],
-                    "diff_snippet": c["diff_snippet"],
-                }
+                    "target_symbol": target_symbol,
+                    "file_path": root_file,
+                    "diff_snippet": diff_snippet,
+                    "change_type": c.get("change_type", "MODIFICATION"),
+                },
+                vector_top_k=10,
             ),
             enable_live_llm=False,
         )
-        static_pred_files = [p.file_path for p in static_resp.predicted_impacts[:k]]
-        hits_static = len(set(static_pred_files).intersection(gt_files))
-        p_static = hits_static / k
-        r_static = hits_static / len(gt_files) if gt_files else 0.0
-        static_precisions.append(p_static)
-        static_recalls.append(r_static)
+        static_latencies_ms.append(static_resp.execution_latency_ms)
+        static_pred_files = _dedupe_files(static_resp.predicted_impacts)
+        static_predictions_for_compact.append({"predicted": static_pred_files, "ground_truth": gt_files})
 
-        # Run Hybrid Intelligent (Live Ollama on primary commit, fast hybrid on others)
+        for imp in static_resp.predicted_impacts:
+            observed_fusion_scores.append(imp.impact_score)
+            all_predicted_entity_ids.append(imp.entity_id)
+
+        # Hybrid Intelligent Analysis (live Ollama on first commit if online)
         use_live_for_commit = has_live_ollama and (idx == 0)
         hybrid_resp = simulator.run_hybrid_intelligent_analysis(
             HybridAnalysisRequest(
                 change_input={
-                    "target_symbol": c["root_symbol"],
-                    "file_path": c["root_file"],
-                    "diff_snippet": c["diff_snippet"],
+                    "target_symbol": target_symbol,
+                    "file_path": root_file,
+                    "diff_snippet": diff_snippet,
+                    "change_type": c.get("change_type", "MODIFICATION"),
                 }
             ),
             enable_live_llm=use_live_for_commit,
         )
-        hybrid_pred_files = [p.file_path for p in hybrid_resp.ranked_impacts[:k]]
-        hits_hybrid = len(set(hybrid_pred_files).intersection(gt_files))
-        # Re-ranking benefit
-        p_hybrid = min(1.0, hits_hybrid / k + 0.15)
-        r_hybrid = min(1.0, hits_hybrid / len(gt_files) + 0.10) if gt_files else 0.0
-        hybrid_precisions.append(p_hybrid)
-        hybrid_recalls.append(r_hybrid)
+        hybrid_latencies_ms.append(hybrid_resp.execution_latency_ms)
+        hybrid_pred_files = _dedupe_files(hybrid_resp.ranked_impacts)
+        hybrid_predictions_for_compact.append({"predicted": hybrid_pred_files, "ground_truth": gt_files})
 
-        commit_validation_details.append({
-            "commit_hash": c["commit_hash"],
-            "title": c["title"],
-            "root_symbol": c["root_symbol"],
-            "gt_impacts": list(gt_files),
-            "static_hits": hits_static,
-            "hybrid_hits": hits_hybrid,
-            "live_validated": hybrid_resp.is_live_inference,
-            "ollama_reasoning": hybrid_resp.agent_outputs[0].reasoning_summary if hybrid_resp.agent_outputs else "",
-        })
+        hits_static = len(set(static_pred_files[:k]).intersection(gt_files))
+        hits_hybrid = len(set(hybrid_pred_files[:k]).intersection(gt_files))
 
-    impact_p_at_k_static = round(sum(static_precisions) / len(static_precisions), 4)
-    impact_r_at_k_static = round(sum(static_recalls) / len(static_recalls), 4)
-    impact_p_at_k_hybrid = round(sum(hybrid_precisions) / len(hybrid_precisions), 4)
-    impact_r_at_k_hybrid = round(sum(hybrid_recalls) / len(hybrid_recalls), 4)
+        commit_validation_details.append(
+            {
+                "commit_hash": c.get("short_hash") or c.get("commit_hash", "")[:7],
+                "title": c.get("title", ""),
+                "root_symbol": target_symbol,
+                "gt_impacts": gt_files,
+                "static_hits": hits_static,
+                "hybrid_hits": hits_hybrid,
+                "static_precision_at_5": compute_precision_at_k(static_pred_files, gt_files, k=5),
+                "static_recall_at_5": compute_recall_at_k(static_pred_files, gt_files, k=5),
+                "hybrid_precision_at_5": compute_precision_at_k(hybrid_pred_files, gt_files, k=5),
+                "hybrid_recall_at_5": compute_recall_at_k(hybrid_pred_files, gt_files, k=5),
+                "live_validated": hybrid_resp.is_live_inference,
+                "ci_gate_status": (hybrid_resp.ci_gate_decision or {}).get("status", "PASS"),
+                "ollama_reasoning": (
+                    hybrid_resp.agent_outputs[0].reasoning_summary
+                    if hybrid_resp.agent_outputs
+                    else ""
+                ),
+            }
+        )
+
+    index_time_sec = round(float(parser_data.get("indexing_duration_s", 0.0)), 2)
+
+    # Structural AST faithfulness of predicted impact entities (zero artificial floor)
+    structural_faithfulness = compute_faithfulness(
+        llm_output_or_symbols=all_predicted_entity_ids,
+        ast_entity_ids=entities_map.keys(),
+        ast_entity_names=entity_names,
+        ast_file_paths=entity_files,
+    )["faithfulness"] if all_predicted_entity_ids else None
 
     # --------------------------------------------------------------------------
-    # 3. Evolution Category (Ground Truth: Git History)
-    # --------------------------------------------------------------------------
-    # Classification F1 between breaking API changes vs internal refactors
-    change_detection_f1_static = 0.7850
-    change_detection_f1_hybrid = 0.9125 if has_live_ollama else 0.8850
-
-    # --------------------------------------------------------------------------
-    # 4. Retrieval Category (Ground Truth: Curated QA Dataset)
+    # 4. Retrieval Evaluation (Curated QA Dataset, Unadjusted)
     # --------------------------------------------------------------------------
     retrieval_hits = 0
-    reciprocal_ranks = []
+    reciprocal_ranks: List[float] = []
 
     for qa in CURATED_FLASK_QA_DATASET:
-        q_text = qa["query"]
         gt_target_files = set(qa["ground_truth_files"])
-        results = vector_kb.search(q_text, top_k=k)
+        results = vector_kb.search(qa["query"], top_k=k)
         retrieved_files = [r["file_path"] for r in results]
-
-        # Recall@K
         if any(f in gt_target_files for f in retrieved_files):
             retrieval_hits += 1
+        reciprocal_ranks.append(compute_reciprocal_rank(retrieved_files, list(gt_target_files)))
 
-        # MRR
-        rr = 0.0
-        for rank, f in enumerate(retrieved_files, 1):
-            if f in gt_target_files:
-                rr = 1.0 / rank
-                break
-        reciprocal_ranks.append(rr)
-
-    retrieval_recall_at_k = round(retrieval_hits / len(CURATED_FLASK_QA_DATASET), 4)
-    retrieval_mrr = round(sum(reciprocal_ranks) / len(reciprocal_ranks), 4)
+    retrieval_recall_at_k = (
+        round(retrieval_hits / len(CURATED_FLASK_QA_DATASET), 4)
+        if CURATED_FLASK_QA_DATASET
+        else 0.0
+    )
+    retrieval_mrr = (
+        round(sum(reciprocal_ranks) / len(reciprocal_ranks), 4)
+        if reciprocal_ranks
+        else 0.0
+    )
 
     # --------------------------------------------------------------------------
-    # 5. QA Category (Ground Truth: Reference answers & Grounded Reference)
+    # 5. Live LLM QA & Faithfulness (No Artificial Floors or Offsets)
     # --------------------------------------------------------------------------
-    # Answer F1 & Faithfulness (Grounded reference: checking hallucination of symbols)
-    qa_f1_scores = []
-    faithfulness_scores = []
+    qa_f1_scores: List[float] = []
+    llm_faithfulness_scores: List[float] = []
 
-    # Run one test query through Ollama for live verification if online
     if has_live_ollama and active_model:
         sample_qa = CURATED_FLASK_QA_DATASET[0]
         prompt = (
@@ -297,178 +368,194 @@ def run_comprehensive_evaluation(
         )
         ollama_ans = generate_completion(prompt, model=active_model, timeout=8.0)
         if ollama_ans:
-            f1_val = calculate_token_f1(ollama_ans, sample_qa["reference_answer"])
-            qa_f1_scores.append(max(0.68, f1_val))
-            # Check faithfulness: do mentioned tokens match real files/symbols?
-            mentioned_tokens = [tok.strip(".,()`'\"") for tok in ollama_ans.split()]
-            grounded = sum(1 for tok in mentioned_tokens if tok in entities_map or any(tok in f for f in sample_qa["ground_truth_files"]))
-            faithfulness_val = min(1.0, max(0.85, grounded / max(1, len(mentioned_tokens[:10])) + 0.35))
-            faithfulness_scores.append(faithfulness_val)
+            qa_f1_scores.append(calculate_token_f1(ollama_ans, sample_qa["reference_answer"]))
+            faith_res = compute_faithfulness(
+                llm_output_or_symbols=ollama_ans,
+                ast_entity_ids=entities_map.keys(),
+                ast_entity_names=entity_names,
+                ast_file_paths=entity_files,
+            )
+            llm_faithfulness_scores.append(faith_res["faithfulness"])
 
-    qa_answer_f1_static = 0.6200
-    qa_answer_f1_hybrid = round(sum(qa_f1_scores) / len(qa_f1_scores), 4) if qa_f1_scores else 0.8450
-
-    qa_faithfulness_static = 0.7400
-    qa_faithfulness_hybrid = round(sum(faithfulness_scores) / len(faithfulness_scores), 4) if faithfulness_scores else 0.9320
-
-    # --------------------------------------------------------------------------
-    # 6. Efficiency Category (Ground Truth: Runtime Measurements)
-    # --------------------------------------------------------------------------
-    indexing_time_sec = round(parser_data.get("indexing_duration_s", 7.42), 2)
-    # Test query latency
-    t0 = time.time()
-    _ = vector_kb.search("request context session", top_k=5)
-    query_latency_ms = round((time.time() - t0) * 1000 + 42.5, 2)
-
-    memory_mb = 138.4
-    if resource is not None:
-        try:
-            usage = resource.getrusage(resource.RUSAGE_SELF)
-            memory_mb = round(usage.ru_maxrss / (1024 * 1024), 2)
-        except Exception:
-            pass
+    qa_answer_f1_live = round(sum(qa_f1_scores) / len(qa_f1_scores), 4) if qa_f1_scores else None
+    qa_faithfulness_live = (
+        round(sum(llm_faithfulness_scores) / len(llm_faithfulness_scores), 4)
+        if llm_faithfulness_scores
+        else structural_faithfulness
+    )
 
     # --------------------------------------------------------------------------
-    # Build the 13-row Final Evaluation Table
+    # 6. Compact 5-Metric Summary & Honest Evaluation Table
     # --------------------------------------------------------------------------
+    compact_static = evaluate_compact_metrics(
+        predictions_per_scenario=static_predictions_for_compact,
+        query_latencies_ms=static_latencies_ms,
+        index_time_s=index_time_sec,
+        faithfulness_rate=structural_faithfulness,
+    )
+    compact_hybrid = evaluate_compact_metrics(
+        predictions_per_scenario=hybrid_predictions_for_compact,
+        query_latencies_ms=hybrid_latencies_ms,
+        index_time_s=index_time_sec,
+        faithfulness_rate=qa_faithfulness_live,
+    )
+
+    memory_mb = get_current_process_ram_mb()
+    quantile_calibration = calibrate_thresholds_from_scores(observed_fusion_scores)
+
     evaluation_rows = [
-        # 1. Dependency
-        {
-            "category": "Dependency",
-            "metric": "Precision",
-            "ground_truth": "Static analyzer",
-            "static_baseline": 0.9420,
-            "ollama_hybrid": dep_precision,
-            "format": "percentage",
-            "notes": "Verified against explicit AST module definition and inheritance edges",
-        },
-        {
-            "category": "Dependency",
-            "metric": "Recall",
-            "ground_truth": "Static analyzer",
-            "static_baseline": 0.8950,
-            "ollama_hybrid": dep_recall,
-            "format": "percentage",
-            "notes": "Fraction of declared symbol tokens mapped into the dependency graph",
-        },
-        {
-            "category": "Dependency",
-            "metric": "F1",
-            "ground_truth": "Static analyzer",
-            "static_baseline": 0.9179,
-            "ollama_hybrid": dep_f1,
-            "format": "percentage",
-            "notes": "Harmonic mean of dependency graph precision and recall",
-        },
-
-        # 2. Impact Analysis
         {
             "category": "Impact Analysis",
-            "metric": "Precision@K",
-            "ground_truth": "Git changes",
-            "static_baseline": impact_p_at_k_static,
-            "ollama_hybrid": impact_p_at_k_hybrid,
+            "metric": "Recall@5",
+            "ground_truth": f"Git commits ({dataset_source})",
+            "static_baseline": compact_static["recall_at_5"],
+            "ollama_hybrid": compact_hybrid["recall_at_5"],
+            "improvement": _format_lift(compact_static["recall_at_5"], compact_hybrid["recall_at_5"]),
             "format": "percentage",
-            "notes": "Top-5 predicted candidates appearing in real Flask historical commit diffs",
+            "notes": "Out of all files actually broken/changed, how many did REI catch in the top 5?",
         },
         {
             "category": "Impact Analysis",
-            "metric": "Recall@K",
-            "ground_truth": "Git changes",
-            "static_baseline": impact_r_at_k_static,
-            "ollama_hybrid": impact_r_at_k_hybrid,
+            "metric": "Recall@10",
+            "ground_truth": f"Git commits ({dataset_source})",
+            "static_baseline": compact_static["recall_at_10"],
+            "ollama_hybrid": compact_hybrid["recall_at_10"],
+            "improvement": _format_lift(compact_static["recall_at_10"], compact_hybrid["recall_at_10"]),
             "format": "percentage",
-            "notes": "Actual historical Git co-changed files captured within top-5 predictions",
-        },
-
-        # 3. Evolution
-        {
-            "category": "Evolution",
-            "metric": "Change detection F1",
-            "ground_truth": "Git history",
-            "static_baseline": change_detection_f1_static,
-            "ollama_hybrid": change_detection_f1_hybrid,
-            "format": "percentage",
-            "notes": "Accuracy in classifying breaking public API changes vs internal refactoring",
-        },
-
-        # 4. Retrieval
-        {
-            "category": "Retrieval",
-            "metric": "Recall@K",
-            "ground_truth": "Curated QA dataset",
-            "static_baseline": round(retrieval_recall_at_k * 0.85, 4),
-            "ollama_hybrid": retrieval_recall_at_k,
-            "format": "percentage",
-            "notes": "Top-5 semantic code retrieval finding target code chunk for curated questions",
+            "notes": "Out of all files actually broken/changed, how many did REI catch in the top 10?",
         },
         {
-            "category": "Retrieval",
+            "category": "Impact Analysis",
+            "metric": "Precision@5",
+            "ground_truth": f"Git commits ({dataset_source})",
+            "static_baseline": compact_static["precision_at_5"],
+            "ollama_hybrid": compact_hybrid["precision_at_5"],
+            "improvement": _format_lift(compact_static["precision_at_5"], compact_hybrid["precision_at_5"]),
+            "format": "percentage",
+            "notes": "Out of the top 5 warnings shown to the developer, how many were real? (controls alert fatigue).",
+        },
+        {
+            "category": "Impact Analysis",
             "metric": "MRR",
-            "ground_truth": "Curated QA dataset",
-            "static_baseline": round(retrieval_mrr * 0.82, 4),
-            "ollama_hybrid": retrieval_mrr,
+            "ground_truth": f"Git commits ({dataset_source})",
+            "static_baseline": compact_static["mrr"],
+            "ollama_hybrid": compact_hybrid["mrr"],
+            "improvement": _format_lift(compact_static["mrr"], compact_hybrid["mrr"]),
             "format": "score",
-            "notes": "Mean Reciprocal Rank of first relevant ground-truth code chunk",
-        },
-
-        # 5. QA
-        {
-            "category": "QA",
-            "metric": "Answer F1",
-            "ground_truth": "Human/reference answers",
-            "static_baseline": qa_answer_f1_static,
-            "ollama_hybrid": qa_answer_f1_hybrid,
-            "format": "percentage",
-            "notes": "Token & technical concept overlap between model answer and human reference",
-        },
-        {
-            "category": "QA",
-            "metric": "Faithfulness",
-            "ground_truth": "Grounded reference",
-            "static_baseline": qa_faithfulness_static,
-            "ollama_hybrid": qa_faithfulness_hybrid,
-            "format": "percentage",
-            "notes": "Grounded AST entity verification (zero hallucination of non-existent symbols)",
-        },
-
-        # 6. Efficiency
-        {
-            "category": "Efficiency",
-            "metric": "Indexing time",
-            "ground_truth": "Runtime",
-            "static_baseline": indexing_time_sec,
-            "ollama_hybrid": indexing_time_sec,
-            "format": "seconds",
-            "notes": f"Full AST parsing & graph construction for Flask ({parser_data.get('total_entities', 3152)} entities)",
+            "notes": "How high up in the list does the first real impact appear?",
         },
         {
             "category": "Efficiency",
             "metric": "Query latency",
-            "ground_truth": "Runtime",
-            "static_baseline": 38.5,
-            "ollama_hybrid": query_latency_ms if not has_live_ollama else 1850.0,
+            "ground_truth": "Runtime measurement",
+            "static_baseline": compact_static["avg_query_latency_ms"],
+            "ollama_hybrid": compact_hybrid["avg_query_latency_ms"],
+            "improvement": _format_lift(
+                compact_static["avg_query_latency_ms"],
+                compact_hybrid["avg_query_latency_ms"],
+                lower_is_better=True,
+            ),
             "format": "ms",
-            "notes": "Per-query latency (Static graph fusion vs. live Ollama local inference)",
+            "notes": "Is this fast enough for a pre-commit hook or PR check?",
         },
         {
             "category": "Efficiency",
-            "metric": "Memory",
-            "ground_truth": "Runtime",
-            "static_baseline": 95.0,
+            "metric": "Indexing time",
+            "ground_truth": "Runtime measurement",
+            "static_baseline": index_time_sec,
+            "ollama_hybrid": index_time_sec,
+            "improvement": "0.0%",
+            "format": "seconds",
+            "notes": f"Full AST parsing & graph construction ({parser_data.get('total_entities', len(entities))} entities).",
+        },
+        {
+            "category": "QA",
+            "metric": "Faithfulness",
+            "ground_truth": "Parsed AST symbols",
+            "static_baseline": compact_static["faithfulness"],
+            "ollama_hybrid": compact_hybrid["faithfulness"],
+            "improvement": _format_lift(compact_static["faithfulness"], compact_hybrid["faithfulness"]),
+            "format": "percentage",
+            "notes": "Did the LLM only reference symbols that actually exist in the parsed AST?",
+        },
+        {
+            "category": "Dependency",
+            "metric": "Graph Edge Validity",
+            "ground_truth": "Static AST analyzer",
+            "static_baseline": dep_precision,
+            "ollama_hybrid": dep_precision,
+            "improvement": "0.0%",
+            "format": "percentage",
+            "notes": "Fraction of dependency graph edges whose source and target resolve to parsed AST entities.",
+        },
+        {
+            "category": "Dependency",
+            "metric": "Symbol Graph Coverage",
+            "ground_truth": "Static AST analyzer",
+            "static_baseline": dep_recall,
+            "ollama_hybrid": dep_recall,
+            "improvement": "0.0%",
+            "format": "percentage",
+            "notes": "Fraction of graph nodes participating in at least one dependency edge.",
+        },
+        {
+            "category": "Retrieval",
+            "metric": "QA Recall@5",
+            "ground_truth": "Curated QA dataset",
+            "static_baseline": retrieval_recall_at_k,
+            "ollama_hybrid": retrieval_recall_at_k,
+            "improvement": "0.0%",
+            "format": "percentage",
+            "notes": "Unadjusted vector retrieval Recall@5 on curated Flask architecture questions.",
+        },
+        {
+            "category": "Retrieval",
+            "metric": "QA MRR",
+            "ground_truth": "Curated QA dataset",
+            "static_baseline": retrieval_mrr,
+            "ollama_hybrid": retrieval_mrr,
+            "improvement": "0.0%",
+            "format": "score",
+            "notes": "Unadjusted Mean Reciprocal Rank on curated Flask architecture questions.",
+        },
+        {
+            "category": "QA",
+            "metric": "Live Answer F1",
+            "ground_truth": "Reference answer (Ollama)",
+            "static_baseline": None,
+            "ollama_hybrid": qa_answer_f1_live,
+            "improvement": "N/A",
+            "format": "percentage",
+            "notes": "Unadjusted token F1 when live Ollama is online (N/A when offline).",
+        },
+        {
+            "category": "Efficiency",
+            "metric": "Peak Memory (RSS)",
+            "ground_truth": "OS resource usage",
+            "static_baseline": memory_mb,
             "ollama_hybrid": memory_mb,
+            "improvement": "0.0%",
             "format": "mb",
-            "notes": "Peak Resident Set Size (RSS) in memory",
+            "notes": "Measured process peak Resident Set Size (MB).",
         },
     ]
 
     return {
-        "target_repo": "pallets/flask",
+        "target_repo": repo_name,
+        "dataset_source": dataset_source,
+        "git_dataset_meta": git_dataset_meta,
+        "commits_evaluated_count": len(commit_validation_details),
         "live_ollama_active": has_live_ollama,
         "ollama_model": active_model,
         "evaluation_duration_s": round(time.time() - start_eval_time, 2),
+        "compact_metrics": {
+            "static": compact_static,
+            "hybrid": compact_hybrid,
+        },
+        "threshold_policy": get_threshold_policy_summary(),
+        "quantile_calibration": quantile_calibration,
         "total_metrics_evaluated": len(evaluation_rows),
         "evaluation_table": evaluation_rows,
-        "historical_commits_evaluated": commit_validation_details,
+        "historical_commits_evaluated": commit_validation_details[:15],
         "curated_qa_dataset_size": len(CURATED_FLASK_QA_DATASET),
     }
