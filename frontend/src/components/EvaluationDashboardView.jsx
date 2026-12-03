@@ -38,6 +38,8 @@ export default function EvaluationDashboardView() {
   const [comprehensiveData, setComprehensiveData] = useState(null);
   const [benchmarkData, setBenchmarkData] = useState(null);
   const [dynamicBenchmark, setDynamicBenchmark] = useState(null);
+  const [alphaSweepData, setAlphaSweepData] = useState(null);
+  const [sweepingAlpha, setSweepingAlpha] = useState(false);
   const [loading, setLoading] = useState(false);
   const [selectedCommit, setSelectedCommit] = useState(null);
 
@@ -121,11 +123,26 @@ export default function EvaluationDashboardView() {
       .catch(err => console.error(err));
   };
 
+  const fetchAlphaSweep = (forceRefresh = false) => {
+    setSweepingAlpha(true);
+    fetch(`/api/eval/alpha-sweep${forceRefresh ? '?force_refresh=true' : ''}`)
+      .then(res => res.json())
+      .then(d => {
+        setAlphaSweepData(d);
+        setSweepingAlpha(false);
+      })
+      .catch(err => {
+        console.error(err);
+        setSweepingAlpha(false);
+      });
+  };
+
   useEffect(() => {
     fetchDynamicBenchmark();
     runAutoModelSelection('BALANCED');
     fetchComprehensiveEval();
     fetchBenchmarkEval();
+    fetchAlphaSweep();
   }, []);
 
   const formatValue = (val, format) => {
@@ -540,42 +557,167 @@ export default function EvaluationDashboardView() {
       {/* TAB 2: COMPREHENSIVE EMPIRICAL EVALUATION MATRIX */}
       {activeTab === 'COMPREHENSIVE' && (
         <div className="space-y-8">
-          {/* Quick Metrics KPI Highlights */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
-              <div className="text-xs text-slate-400 font-semibold uppercase">Dependency Extraction F1</div>
-              <div className="text-2xl font-bold text-blue-400 mt-1 font-mono">99.7%</div>
-              <div className="text-[11px] text-slate-400 mt-1">Ground Truth: Static AST Analyzer</div>
+          {/* Compact 5-Metric Plain-English Developer Scorecard */}
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+              <div>
+                <h3 className="font-bold text-white font-mono text-sm">
+                  Compact 5-Metric Developer Scorecard (Unadjusted Model Output)
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Dataset Source: <span className="text-indigo-300 font-mono">{comprehensiveData?.dataset_source || 'Loading...'}</span>
+                  {comprehensiveData?.commits_evaluated_count ? ` (${comprehensiveData.commits_evaluated_count} historical commits)` : ''}
+                </p>
+              </div>
+              <span className="text-[11px] font-mono px-2.5 py-1 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/30">
+                Zero Artificial Multipliers
+              </span>
             </div>
 
-            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
-              <div className="text-xs text-slate-400 font-semibold uppercase">Impact Recall @ K=5</div>
-              <div className="text-2xl font-bold text-emerald-400 mt-1 font-mono">55.8%</div>
-              <div className="text-[11px] text-slate-400 mt-1">Ground Truth: Git History Commits</div>
-            </div>
+            <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
+              <div className="bg-slate-950 border border-slate-800 p-4 rounded-xl">
+                <div className="text-[11px] text-slate-400 font-semibold uppercase">Recall@5 / @10</div>
+                <div className="text-xl font-bold text-emerald-400 mt-1 font-mono">
+                  {comprehensiveData?.compact_metrics?.static
+                    ? `${(comprehensiveData.compact_metrics.static.recall_at_5 * 100).toFixed(1)}% / ${(comprehensiveData.compact_metrics.static.recall_at_10 * 100).toFixed(1)}%`
+                    : 'N/A'}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">Out of all files actually broken/changed, how many did REI catch in top K?</div>
+              </div>
 
-            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
-              <div className="text-xs text-slate-400 font-semibold uppercase">Ollama Faithfulness</div>
-              <div className="text-2xl font-bold text-pink-400 mt-1 font-mono">85.0%</div>
-              <div className="text-[11px] text-slate-400 mt-1">Ground Truth: Grounded Reference AST</div>
-            </div>
+              <div className="bg-slate-950 border border-slate-800 p-4 rounded-xl">
+                <div className="text-[11px] text-slate-400 font-semibold uppercase">Precision@5</div>
+                <div className="text-xl font-bold text-blue-400 mt-1 font-mono">
+                  {comprehensiveData?.compact_metrics?.static
+                    ? `${(comprehensiveData.compact_metrics.static.precision_at_5 * 100).toFixed(1)}%`
+                    : 'N/A'}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">Out of the top 5 warnings shown to the developer, how many were real?</div>
+              </div>
 
-            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
-              <div className="text-xs text-slate-400 font-semibold uppercase">Query Latency</div>
-              <div className="text-2xl font-bold text-cyan-400 mt-1 font-mono">1.2 ms</div>
-              <div className="text-[11px] text-slate-400 mt-1">Sub-millisecond Graph Traversal</div>
+              <div className="bg-slate-950 border border-slate-800 p-4 rounded-xl">
+                <div className="text-[11px] text-slate-400 font-semibold uppercase">MRR</div>
+                <div className="text-xl font-bold text-indigo-400 mt-1 font-mono">
+                  {comprehensiveData?.compact_metrics?.static?.mrr !== undefined
+                    ? comprehensiveData.compact_metrics.static.mrr.toFixed(3)
+                    : 'N/A'}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">How high up in the list does the first real impact appear?</div>
+              </div>
+
+              <div className="bg-slate-950 border border-slate-800 p-4 rounded-xl">
+                <div className="text-[11px] text-slate-400 font-semibold uppercase">Latency &amp; Index Time</div>
+                <div className="text-xl font-bold text-cyan-400 mt-1 font-mono">
+                  {comprehensiveData?.compact_metrics?.static?.avg_query_latency_ms !== undefined &&
+                  comprehensiveData?.compact_metrics?.static?.avg_query_latency_ms !== null
+                    ? `${comprehensiveData.compact_metrics.static.avg_query_latency_ms}ms / ${comprehensiveData.compact_metrics.static.index_time_s ?? 0}s`
+                    : 'N/A'}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">Is this fast enough for a pre-commit hook or PR check?</div>
+              </div>
+
+              <div className="bg-slate-950 border border-slate-800 p-4 rounded-xl">
+                <div className="text-[11px] text-slate-400 font-semibold uppercase">Faithfulness</div>
+                <div className="text-xl font-bold text-pink-400 mt-1 font-mono">
+                  {comprehensiveData?.compact_metrics?.hybrid?.faithfulness !== null &&
+                  comprehensiveData?.compact_metrics?.hybrid?.faithfulness !== undefined
+                    ? `${(comprehensiveData.compact_metrics.hybrid.faithfulness * 100).toFixed(1)}%`
+                    : 'N/A'}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">Did the LLM only reference symbols that actually exist in the parsed AST?</div>
+              </div>
             </div>
           </div>
 
-          {/* 13-Metric Benchmark Table */}
+          {/* Alpha Grid Sweep & Dynamic vs Fixed Validation */}
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div>
+                <h3 className="font-bold text-white font-mono text-sm">
+                  Fusion Weight (&alpha;) Calibration &amp; Dynamic vs. Fixed Validation
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Grid sweep over &alpha; &isin; [0.0, 1.0] (step 0.05) on validation commits, then held-out test validation.
+                </p>
+              </div>
+              <button
+                onClick={() => fetchAlphaSweep(true)}
+                disabled={sweepingAlpha}
+                className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-mono font-semibold disabled:opacity-50"
+              >
+                {sweepingAlpha ? 'Running Sweep...' : 'Re-run Alpha Sweep'}
+              </button>
+            </div>
+
+            {alphaSweepData && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs font-mono">
+                  <div className="bg-slate-950 border border-slate-800 p-4 rounded-lg">
+                    <div className="text-slate-400 uppercase text-[10px]">Data-Backed Optimal &alpha;</div>
+                    <div className="text-2xl font-bold text-indigo-400 mt-1">
+                      {alphaSweepData.recommended_default_alpha?.toFixed(2)}
+                    </div>
+                    <div className="text-slate-500 mt-1">
+                      Val F1: {alphaSweepData.validation_sweep?.best_validation_metrics?.f1?.toFixed(3)} &bull; MRR: {alphaSweepData.validation_sweep?.best_validation_metrics?.mrr?.toFixed(3)}
+                    </div>
+                  </div>
+                  <div className="bg-slate-950 border border-slate-800 p-4 rounded-lg">
+                    <div className="text-slate-400 uppercase text-[10px]">Test Set: Fixed vs. Dynamic F1</div>
+                    <div className="text-lg font-bold text-white mt-1">
+                      {alphaSweepData.fixed_test_metrics?.f1?.toFixed(3)} vs. {alphaSweepData.dynamic_test_metrics?.f1?.toFixed(3)}
+                    </div>
+                    <div className="text-slate-500 mt-1">
+                      &Delta;MRR: {alphaSweepData.deltas?.delta_mrr >= 0 ? '+' : ''}{alphaSweepData.deltas?.delta_mrr?.toFixed(3)} &bull; &Delta;Latency: {alphaSweepData.deltas?.delta_latency_ms}ms
+                    </div>
+                  </div>
+                  <div className="bg-slate-950 border border-slate-800 p-4 rounded-lg">
+                    <div className="text-slate-400 uppercase text-[10px]">Validation Decision</div>
+                    <div className={`text-lg font-bold mt-1 ${alphaSweepData.decision === 'KEEP_DYNAMIC' ? 'text-emerald-400' : 'text-amber-400'}`}>
+                      {alphaSweepData.decision}
+                    </div>
+                    <div className="text-slate-500 mt-1">{alphaSweepData.rationale}</div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Central Decision Threshold Policies */}
+          {comprehensiveData?.threshold_policy && (
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-3">
+              <h3 className="font-bold text-white font-mono text-sm">
+                Central Decision Thresholds &amp; CI/CD Gate Policies
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs font-mono">
+                <div className="bg-slate-950 border border-slate-800 p-4 rounded-lg space-y-1">
+                  <div className="text-indigo-300 font-bold">Impact Severity Cutoffs</div>
+                  <div className="text-slate-300">HIGH (&ge; {comprehensiveData.threshold_policy.impact_score_thresholds.high_cutoff}): PR Comment</div>
+                  <div className="text-slate-400">MEDIUM (&ge; {comprehensiveData.threshold_policy.impact_score_thresholds.medium_cutoff}): PR Summary</div>
+                  <div className="text-slate-500">LOW (&lt; {comprehensiveData.threshold_policy.impact_score_thresholds.medium_cutoff}): Hidden Audit Log</div>
+                </div>
+                <div className="bg-slate-950 border border-slate-800 p-4 rounded-lg space-y-1">
+                  <div className="text-amber-300 font-bold">CI/CD Gate Rules</div>
+                  <div className="text-slate-300">Public API Break Conf &ge; {comprehensiveData.threshold_policy.cicd_gate_policy.public_api_break_confidence_threshold}: Require Review</div>
+                  <div className="text-slate-400">HIGH-Risk Without Test Co-Change: WARN</div>
+                </div>
+                <div className="bg-slate-950 border border-slate-800 p-4 rounded-lg space-y-1">
+                  <div className="text-cyan-300 font-bold">Resource Fallback Budgets</div>
+                  <div className="text-slate-300">Latency Budget: {comprehensiveData.threshold_policy.fallback_budget_policy.max_latency_budget_ms} ms</div>
+                  <div className="text-slate-400">RAM Budget: {comprehensiveData.threshold_policy.fallback_budget_policy.max_ram_budget_mb} MB</div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Benchmark Table */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-lg">
             <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
               <div>
                 <h3 className="font-bold text-white font-mono text-sm">
-                  Empirical Evaluation: Baseline vs. Ground Truth
+                  Empirical Evaluation: Static Baseline vs. Hybrid Engine
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  13 core software engineering metrics across 6 specialized evaluation categories.
+                  True unadjusted metrics across Impact Analysis, Retrieval, QA Faithfulness, Dependency Graph, and Efficiency.
                 </p>
               </div>
             </div>
@@ -587,7 +729,7 @@ export default function EvaluationDashboardView() {
                     <th className="py-3 px-4">Category</th>
                     <th className="py-3 px-4">Metric</th>
                     <th className="py-3 px-4">Static Baseline</th>
-                    <th className="py-3 px-4">REI Engine</th>
+                    <th className="py-3 px-4">REI Hybrid</th>
                     <th className="py-3 px-4">Relative Lift</th>
                     <th className="py-3 px-4">Ground Truth Source</th>
                   </tr>
@@ -603,7 +745,7 @@ export default function EvaluationDashboardView() {
                           </span>
                         </td>
                         <td className="py-3 px-4 font-bold text-white">{row.metric}</td>
-                        <td className="py-3 px-4 text-slate-400">{formatValue(row.baseline, row.format)}</td>
+                        <td className="py-3 px-4 text-slate-400">{formatValue(row.static_baseline, row.format)}</td>
                         <td className="py-3 px-4 font-bold text-indigo-300">{formatValue(row.ollama_hybrid, row.format)}</td>
                         <td className="py-3 px-4 text-emerald-400 font-semibold">{row.improvement}</td>
                         <td className="py-3 px-4 text-slate-400">{row.ground_truth}</td>

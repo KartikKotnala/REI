@@ -38,6 +38,8 @@ export default function ImpactSimulatorView() {
   const [targetSymbol, setTargetSymbol] = useState('src.flask.a.Flask.run');
   const [filePath, setFilePath] = useState('src/flask/app.py');
   const [diffSnippet, setDiffSnippet] = useState('- def run(self, host=None, port=None, debug=None, load_dotenv=True, **options):\n+ def run(self, host=None, port=None, debug=None, load_dotenv=True, ssl_context=None, **options):');
+  const [alphaMode, setAlphaMode] = useState('dynamic');
+  const [fusionAlpha, setFusionAlpha] = useState(0.6);
   const [activeTab, setActiveTab] = useState('HYBRID');
 
   const [staticResult, setStaticResult] = useState(null);
@@ -58,12 +60,12 @@ export default function ImpactSimulatorView() {
       fetch('/api/impact/simulate/static', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ change_input: changeInput, fusion_alpha: 0.6 })
+        body: JSON.stringify({ change_input: changeInput, fusion_alpha: fusionAlpha, alpha_mode: alphaMode })
       }).then(r => r.json()),
       fetch('/api/impact/simulate/hybrid', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ change_input: changeInput })
+        body: JSON.stringify({ change_input: changeInput, alpha_mode: alphaMode })
       }).then(r => r.json())
     ])
       .then(([sRes, hRes]) => {
@@ -144,6 +146,41 @@ export default function ImpactSimulatorView() {
             onChange={(e) => setDiffSnippet(e.target.value)}
             className="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
           />
+        </div>
+
+        {/* Fusion Alpha Mode Control */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-950/60 border border-slate-800 rounded-lg p-3">
+          <div className="flex items-center gap-2 text-xs font-mono">
+            <span className="text-slate-400 uppercase font-semibold">Fusion Weight (&alpha;):</span>
+            <button
+              type="button"
+              onClick={() => setAlphaMode('dynamic')}
+              className={`px-2.5 py-1 rounded transition ${alphaMode === 'dynamic' ? 'bg-indigo-600 text-white font-bold' : 'bg-slate-800 text-slate-400 hover:text-white'}`}
+            >
+              Context-Aware Dynamic &alpha;
+            </button>
+            <button
+              type="button"
+              onClick={() => setAlphaMode('fixed')}
+              className={`px-2.5 py-1 rounded transition ${alphaMode === 'fixed' ? 'bg-indigo-600 text-white font-bold' : 'bg-slate-800 text-slate-400 hover:text-white'}`}
+            >
+              Fixed &alpha;
+            </button>
+          </div>
+          {alphaMode === 'fixed' && (
+            <div className="flex items-center gap-3 text-xs font-mono text-slate-300">
+              <span>&alpha; = {fusionAlpha.toFixed(2)}</span>
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.05"
+                value={fusionAlpha}
+                onChange={(e) => setFusionAlpha(parseFloat(e.target.value))}
+                className="accent-indigo-500"
+              />
+            </div>
+          )}
         </div>
 
         <button
@@ -292,6 +329,34 @@ export default function ImpactSimulatorView() {
             </div>
           )}
 
+          {/* CI/CD Gate & Fusion Policy Summary */}
+          {(activeTab === 'HYBRID' ? hybridResult?.ci_gate_decision : staticResult?.ci_gate_decision) && (
+            <div className={`border rounded-xl p-4 text-xs font-mono space-y-1 ${
+              (activeTab === 'HYBRID' ? hybridResult : staticResult).ci_gate_decision.status === 'FAIL_REQUIRE_REVIEW'
+                ? 'bg-rose-950/30 border-rose-700/70 text-rose-200'
+                : (activeTab === 'HYBRID' ? hybridResult : staticResult).ci_gate_decision.status === 'WARN'
+                ? 'bg-amber-950/30 border-amber-700/70 text-amber-200'
+                : 'bg-emerald-950/30 border-emerald-700/70 text-emerald-200'
+            }`}>
+              <div className="flex items-center justify-between">
+                <span className="font-bold uppercase">
+                  CI/CD Gate Decision: {(activeTab === 'HYBRID' ? hybridResult : staticResult).ci_gate_decision.status}
+                </span>
+                {staticResult?.effective_alpha !== undefined && (
+                  <span className="text-slate-300">
+                    Effective &alpha;: {staticResult.effective_alpha.toFixed(2)} ({staticResult.alpha_mode})
+                  </span>
+                )}
+              </div>
+              <div className="text-slate-300">
+                {(activeTab === 'HYBRID' ? hybridResult : staticResult).ci_gate_decision.reasons?.join(' ')}
+              </div>
+              {staticResult?.alpha_rationale && (
+                <div className="text-slate-400">Fusion Rationale: {staticResult.alpha_rationale}</div>
+              )}
+            </div>
+          )}
+
           {/* Impacted Candidates Table */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
             <h3 className="text-lg font-bold text-white">Predicted Impacted Repository Entities</h3>
@@ -304,6 +369,7 @@ export default function ImpactSimulatorView() {
                     <th className="py-3 px-4">File Path</th>
                     <th className="py-3 px-4">Impact Score</th>
                     <th className="py-3 px-4">Severity</th>
+                    <th className="py-3 px-4">PR Visibility</th>
                     <th className="py-3 px-4">Impact Mechanism</th>
                   </tr>
                 </thead>
@@ -317,11 +383,13 @@ export default function ImpactSimulatorView() {
                       <td className="py-3 px-4">
                         <span className={`px-2 py-0.5 rounded font-bold ${
                           imp.severity === 'HIGH' ? 'bg-rose-500/10 text-rose-400 border border-rose-500/30' :
-                          'bg-amber-500/10 text-amber-400 border border-amber-500/30'
+                          imp.severity === 'MEDIUM' ? 'bg-amber-500/10 text-amber-400 border border-amber-500/30' :
+                          'bg-slate-800 text-slate-400 border border-slate-700'
                         }`}>
                           {imp.severity}
                         </span>
                       </td>
+                      <td className="py-3 px-4 text-slate-400">{imp.visibility_action || 'PR_SUMMARY'}</td>
                       <td className="py-3 px-4 text-slate-400">{imp.impact_type}</td>
                     </tr>
                   ))}
