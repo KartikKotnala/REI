@@ -40,6 +40,8 @@ export default function EvaluationDashboardView() {
   const [dynamicBenchmark, setDynamicBenchmark] = useState(null);
   const [alphaSweepData, setAlphaSweepData] = useState(null);
   const [sweepingAlpha, setSweepingAlpha] = useState(false);
+  const [vectorAblationData, setVectorAblationData] = useState(null);
+  const [runningVectorAblation, setRunningVectorAblation] = useState(false);
   const [loading, setLoading] = useState(false);
   const [selectedCommit, setSelectedCommit] = useState(null);
 
@@ -137,6 +139,20 @@ export default function EvaluationDashboardView() {
       });
   };
 
+  const fetchVectorAblation = (forceRefresh = false) => {
+    setRunningVectorAblation(true);
+    fetch(`/api/eval/vector-ablation${forceRefresh ? '?force_refresh=true' : ''}`)
+      .then(res => res.json())
+      .then(d => {
+        setVectorAblationData(d);
+        setRunningVectorAblation(false);
+      })
+      .catch(err => {
+        console.error(err);
+        setRunningVectorAblation(false);
+      });
+  };
+
   useEffect(() => {
     fetchDynamicBenchmark();
     runAutoModelSelection('BALANCED');
@@ -227,6 +243,20 @@ export default function EvaluationDashboardView() {
         >
           <Layers className="w-4 h-4 text-indigo-400" />
           Controlled Testbed Comparison
+        </button>
+        <button
+          onClick={() => {
+            setActiveTab('VECTOR_ABLATION');
+            if (!vectorAblationData) fetchVectorAblation();
+          }}
+          className={`px-5 py-3 font-semibold text-sm border-b-2 flex items-center gap-2 transition ${
+            activeTab === 'VECTOR_ABLATION'
+              ? 'border-indigo-500 text-indigo-400 bg-indigo-500/10'
+              : 'border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <Database className="w-4 h-4 text-cyan-400" />
+          Vector Storage &amp; 3&times;2 Ablation
         </button>
       </div>
 
@@ -784,14 +814,158 @@ export default function EvaluationDashboardView() {
               <div className="bg-slate-950 p-4 rounded-xl border border-indigo-900/60">
                 <div className="text-xs uppercase font-mono text-indigo-400 font-semibold">Hybrid Intelligent Impact</div>
                 <div className="text-2xl font-bold text-indigo-400 font-mono mt-1">
-                  {benchmarkData?.hybrid_intelligent_analysis?.prediction_quality?.mean_f1
+                  {benchmarkData?.hybrid_intelligent_analysis?.prediction_quality?.mean_f1 !== undefined
                     ? `${(benchmarkData.hybrid_intelligent_analysis.prediction_quality.mean_f1 * 100).toFixed(1)}%`
-                    : '49.4%'}
+                    : 'N/A'}
                 </div>
-                <div className="text-xs text-slate-500 font-mono mt-1">Mean F1 Prediction Quality (+20% lift)</div>
+                <div className="text-xs text-slate-500 font-mono mt-1">Unadjusted Mean F1 Prediction Quality</div>
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* TAB 4: VECTOR STORAGE, EMBEDDINGS & 3x2 ABLATION */}
+      {activeTab === 'VECTOR_ABLATION' && (
+        <div className="space-y-8">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-lg font-bold text-white font-mono">
+                Pluggable Vector Storage, Embedding A/B &amp; 3&times;2 Chunking Ablation
+              </h3>
+              <p className="text-xs text-slate-400">
+                Benchmarks TF-IDF vs. FAISS vs. ChromaDB, TF-IDF vs. Jina V2 Base Code, and 3 chunking strategies &times; 2 retrievers.
+              </p>
+            </div>
+            <button
+              onClick={() => fetchVectorAblation(true)}
+              disabled={runningVectorAblation}
+              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-mono font-semibold disabled:opacity-50"
+            >
+              {runningVectorAblation ? 'Running Ablation...' : 'Re-run Vector Ablation'}
+            </button>
+          </div>
+
+          {vectorAblationData && (
+            <>
+              {/* Storage Backend Table */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-800 font-mono text-sm font-bold text-white">
+                  1. Pluggable Vector Storage Benchmark (TF-IDF vs. FAISS vs. ChromaDB)
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs font-mono">
+                    <thead className="bg-slate-950/60 text-slate-400 border-b border-slate-800 uppercase text-[10px]">
+                      <tr>
+                        <th className="py-3 px-4">Backend</th>
+                        <th className="py-3 px-4">Driver Mode</th>
+                        <th className="py-3 px-4">Chunks</th>
+                        <th className="py-3 px-4">Build (ms)</th>
+                        <th className="py-3 px-4">Incremental Upsert (ms)</th>
+                        <th className="py-3 px-4">Query Latency (ms)</th>
+                        <th className="py-3 px-4">Index Size</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                      {vectorAblationData.storage_benchmark?.storage_benchmarks?.map((row, idx) => (
+                        <tr key={idx} className="hover:bg-slate-800/40">
+                          <td className="py-3 px-4 font-bold text-indigo-300 uppercase">{row.backend}</td>
+                          <td className="py-3 px-4 text-slate-400">{row.driver_mode}</td>
+                          <td className="py-3 px-4">{row.chunk_count}</td>
+                          <td className="py-3 px-4">{row.index_build_ms} ms</td>
+                          <td className="py-3 px-4 text-emerald-300">{row.incremental_update_ms} ms</td>
+                          <td className="py-3 px-4 text-cyan-300">{row.avg_query_latency_ms} ms</td>
+                          <td className="py-3 px-4">{(row.index_size_bytes / 1024).toFixed(1)} KB</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Embedding A/B Benchmark */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-800 space-y-1">
+                  <div className="font-mono text-sm font-bold text-white">
+                    2. Embedding Model Benchmark (TF-IDF vs. Jina V2 Base Code vs. MiniLM)
+                  </div>
+                  <p className="text-xs text-emerald-300 font-mono">
+                    {vectorAblationData.embedding_benchmark?.tradeoff_matrix?.recommendation}
+                  </p>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs font-mono">
+                    <thead className="bg-slate-950/60 text-slate-400 border-b border-slate-800 uppercase text-[10px]">
+                      <tr>
+                        <th className="py-3 px-4">Embedder</th>
+                        <th className="py-3 px-4">Driver Mode</th>
+                        <th className="py-3 px-4">QA Recall@5</th>
+                        <th className="py-3 px-4">Commit Recall@5</th>
+                        <th className="py-3 px-4">Combined MRR</th>
+                        <th className="py-3 px-4">Index Time</th>
+                        <th className="py-3 px-4">Query Latency</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                      {vectorAblationData.embedding_benchmark?.embedding_benchmarks?.map((row, idx) => (
+                        <tr key={idx} className="hover:bg-slate-800/40">
+                          <td className="py-3 px-4 font-bold text-white">{row.embedder_key}</td>
+                          <td className="py-3 px-4 text-slate-400">{row.driver_mode}</td>
+                          <td className="py-3 px-4 text-emerald-300">{(row.qa_recall_at_5 * 100).toFixed(1)}%</td>
+                          <td className="py-3 px-4 text-blue-300">{(row.commit_recall_at_5 * 100).toFixed(1)}%</td>
+                          <td className="py-3 px-4 text-indigo-300">{row.combined_mrr?.toFixed(3)}</td>
+                          <td className="py-3 px-4">{row.index_time_s}s</td>
+                          <td className="py-3 px-4 text-cyan-300">{row.avg_query_latency_ms} ms</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* 3x2 Ablation Matrix */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-2">
+                  <div className="font-mono text-sm font-bold text-white">
+                    3. 3&times;2 Ablation Matrix (Chunking Strategy &times; Retriever)
+                  </div>
+                  {vectorAblationData.chunking_ablation_3x2?.winning_config && (
+                    <span className="text-xs font-mono px-2.5 py-1 rounded bg-amber-500/10 text-amber-300 border border-amber-500/30">
+                      Winner: {vectorAblationData.chunking_ablation_3x2.winning_config.chunk_strategy} + {vectorAblationData.chunking_ablation_3x2.winning_config.retriever} (Recall@5={(vectorAblationData.chunking_ablation_3x2.winning_config.recall_at_5 * 100).toFixed(1)}%)
+                    </span>
+                  )}
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs font-mono">
+                    <thead className="bg-slate-950/60 text-slate-400 border-b border-slate-800 uppercase text-[10px]">
+                      <tr>
+                        <th className="py-3 px-4">Chunking Strategy</th>
+                        <th className="py-3 px-4">Retriever</th>
+                        <th className="py-3 px-4">Chunks</th>
+                        <th className="py-3 px-4">Recall@5</th>
+                        <th className="py-3 px-4">MRR</th>
+                        <th className="py-3 px-4">Index Size</th>
+                        <th className="py-3 px-4">Build Time</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                      {vectorAblationData.chunking_ablation_3x2?.ablation_matrix?.map((row, idx) => (
+                        <tr key={idx} className="hover:bg-slate-800/40">
+                          <td className="py-3 px-4 font-bold text-white">{row.chunk_strategy}</td>
+                          <td className="py-3 px-4 text-indigo-300">{row.retriever} ({row.backend})</td>
+                          <td className="py-3 px-4">{row.chunk_count}</td>
+                          <td className="py-3 px-4 text-emerald-300">{(row.recall_at_5 * 100).toFixed(1)}%</td>
+                          <td className="py-3 px-4 text-blue-300">{row.mrr?.toFixed(3)}</td>
+                          <td className="py-3 px-4">{(row.index_size_bytes / 1024).toFixed(1)} KB</td>
+                          <td className="py-3 px-4">{row.index_build_ms} ms</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </>
+          )}
         </div>
       )}
     </div>
