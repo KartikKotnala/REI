@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { apiUrl } from './api';
 import ArchitecturesView from './components/ArchitecturesView';
 import DependencyGraphView from './components/DependencyGraphView';
 import VectorKBView from './components/VectorKBView';
@@ -31,14 +32,14 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState(null);
 
   const fetchHealth = () => {
-    fetch('/api/health')
+    fetch(apiUrl('/api/health'))
       .then(res => res.json())
       .then(data => setHealth(data))
       .catch(() => {});
   };
 
   const fetchPresets = () => {
-    fetch('/api/repository/presets')
+    fetch(apiUrl('/api/repository/presets'))
       .then(res => res.json())
       .then(data => {
         if (data && data.presets) {
@@ -61,7 +62,7 @@ export default function App() {
     setStatusMessage(`Cloning and parsing '${cleanTarget}'... This extracts AST call-graphs and vectors.`);
 
     try {
-      const res = await fetch('/api/repository/target', {
+      const res = await fetch(apiUrl('/api/repository/target'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target: cleanTarget }),

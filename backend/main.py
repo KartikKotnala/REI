@@ -6,6 +6,7 @@ Serves AST entities, dependency graphs, vector knowledge base searches, impact s
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import Dict, Any, List, Optional
+import os
 import time
 from pydantic import BaseModel
 
@@ -35,11 +36,13 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# Enable CORS for React frontend
+# Enable CORS for React frontend (Render Static Site + local dev)
+_cors_raw = os.getenv("REI_CORS_ORIGINS", "*").strip()
+_cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip()] or ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=("*" not in _cors_origins),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -161,8 +164,24 @@ def load_repository(target: str = "pallets/flask") -> float:
         raise HTTPException(status_code=400, detail=f"Failed to load repository '{target}': {str(e)}")
 
 
-# Initialize with pallets/flask by default
-load_repository("pallets/flask")
+# Initialize default repository with graceful local fallback for cloud cold starts
+_startup_target = os.getenv("REI_DEFAULT_REPO", "pallets/flask")
+try:
+    load_repository(_startup_target)
+except Exception as _startup_err:
+    logger.warning(f"Startup load for '{_startup_target}' failed ({_startup_err}); falling back to SmartFix.")
+    load_repository("SmartFix")
+
+
+@app.get("/")
+def root_status():
+    return {
+        "service": "Repository Evolution Intelligence (REI) API",
+        "status": "online",
+        "active_target": current_target,
+        "docs": "/docs",
+        "health": "/api/health",
+    }
 
 
 class VectorSearchRequest(BaseModel):
@@ -703,4 +722,4 @@ def manually_apply_model(req: ApplyModelRequest):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))

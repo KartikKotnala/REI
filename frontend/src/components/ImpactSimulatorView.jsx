@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { apiUrl } from '../api';
 import { Play, Activity, AlertTriangle, CheckCircle, ShieldAlert, Cpu, Layers, ListOrdered, Sparkles } from 'lucide-react';
 
 export default function ImpactSimulatorView() {
@@ -57,12 +58,12 @@ export default function ImpactSimulatorView() {
     };
 
     Promise.all([
-      fetch('/api/impact/simulate/static', {
+      fetch(apiUrl('/api/impact/simulate/static'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ change_input: changeInput, fusion_alpha: fusionAlpha, alpha_mode: alphaMode })
       }).then(r => r.json()),
-      fetch('/api/impact/simulate/hybrid', {
+      fetch(apiUrl('/api/impact/simulate/hybrid'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ change_input: changeInput, alpha_mode: alphaMode })

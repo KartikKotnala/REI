@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { apiUrl } from '../api';
 import { Database, Search, Sparkles, Sliders, Filter } from 'lucide-react';
 
 export default function VectorKBView() {
@@ -15,7 +16,7 @@ export default function VectorKBView() {
   const [configuring, setConfiguring] = useState(false);
 
   useEffect(() => {
-    fetch('/api/vector-db/config')
+    fetch(apiUrl('/api/vector-db/config'))
       .then(res => res.json())
       .then(d => {
         if (d?.active) {
@@ -29,7 +30,7 @@ export default function VectorKBView() {
 
   const handleApplyConfig = () => {
     setConfiguring(true);
-    fetch('/api/vector-db/configure', {
+    fetch(apiUrl('/api/vector-db/configure'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ backend, embedder, chunk_strategy: chunkStrategy }),
@@ -52,7 +53,7 @@ export default function VectorKBView() {
     if (filterFilePath.trim()) filters.file_path = filterFilePath.trim();
     if (filterType.trim()) filters.type = filterType.trim();
 
-    fetch('/api/vector-db/search', {
+    fetch(apiUrl('/api/vector-db/search'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

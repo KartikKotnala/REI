@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { apiUrl } from '../api';
 import {
   BarChart3,
   RefreshCw,
@@ -52,7 +53,7 @@ export default function EvaluationDashboardView() {
   const [appliedModelSuccess, setAppliedModelSuccess] = useState(null);
 
   const fetchDynamicBenchmark = (forceRefresh = false) => {
-    fetch(`/api/eval/dynamic-benchmark${forceRefresh ? '?force_refresh=true' : ''}`)
+    fetch(apiUrl(`/api/eval/dynamic-benchmark${forceRefresh ? '?force_refresh=true' : ''}`))
       .then(res => res.json())
       .then(d => {
         if (d && d.scenarios) {
@@ -66,7 +67,7 @@ export default function EvaluationDashboardView() {
     setEvaluatingModels(true);
     setAppliedModelSuccess(null);
     try {
-      const res = await fetch('/api/models/auto-select', {
+      const res = await fetch(apiUrl('/api/models/auto-select'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ profile, apply_winner: true })
@@ -86,7 +87,7 @@ export default function EvaluationDashboardView() {
 
   const handleApplySpecificModel = async (modelId) => {
     try {
-      const res = await fetch('/api/models/apply', {
+      const res = await fetch(apiUrl('/api/models/apply'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model_id: modelId })
@@ -103,7 +104,7 @@ export default function EvaluationDashboardView() {
 
   const fetchComprehensiveEval = (forceRefresh = false) => {
     setLoading(true);
-    fetch(`/api/eval/comprehensive${forceRefresh ? '?force_refresh=true' : ''}`)
+    fetch(apiUrl(`/api/eval/comprehensive${forceRefresh ? '?force_refresh=true' : ''}`))
       .then(res => res.json())
       .then(d => {
         setComprehensiveData(d);
@@ -119,7 +120,7 @@ export default function EvaluationDashboardView() {
   };
 
   const fetchBenchmarkEval = () => {
-    fetch('/api/eval/benchmark')
+    fetch(apiUrl('/api/eval/benchmark'))
       .then(res => res.json())
       .then(d => setBenchmarkData(d))
       .catch(err => console.error(err));
@@ -127,7 +128,7 @@ export default function EvaluationDashboardView() {
 
   const fetchAlphaSweep = (forceRefresh = false) => {
     setSweepingAlpha(true);
-    fetch(`/api/eval/alpha-sweep${forceRefresh ? '?force_refresh=true' : ''}`)
+    fetch(apiUrl(`/api/eval/alpha-sweep${forceRefresh ? '?force_refresh=true' : ''}`))
       .then(res => res.json())
       .then(d => {
         setAlphaSweepData(d);
@@ -141,7 +142,7 @@ export default function EvaluationDashboardView() {
 
   const fetchVectorAblation = (forceRefresh = false) => {
     setRunningVectorAblation(true);
-    fetch(`/api/eval/vector-ablation${forceRefresh ? '?force_refresh=true' : ''}`)
+    fetch(apiUrl(`/api/eval/vector-ablation${forceRefresh ? '?force_refresh=true' : ''}`))
       .then(res => res.json())
       .then(d => {
         setVectorAblationData(d);

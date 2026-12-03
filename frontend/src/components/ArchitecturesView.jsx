@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
+import { apiUrl } from '../api';
 import { Layers, Cpu, ShieldCheck, GitBranch, ArrowRight, Zap, Database } from 'lucide-react';
 
 export default function ArchitecturesView() {
   const [data, setData] = useState(null);
 
   useEffect(() => {
-    fetch('/api/architectures')
+    fetch(apiUrl('/api/architectures'))
       .then(res => res.json())
       .then(d => setData(d))
       .catch(err => console.error(err));

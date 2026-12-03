@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { apiUrl } from '../api';
 import {
   GitGraph,
   Search,
@@ -40,7 +41,7 @@ export default function DependencyGraphView() {
 
   useEffect(() => {
     // 1. Fetch entire dependency graph data
-    fetch('/api/graph/dependency')
+    fetch(apiUrl('/api/graph/dependency'))
       .then(res => res.json())
       .then(d => {
         setGraphData(d);
@@ -51,7 +52,7 @@ export default function DependencyGraphView() {
       .catch(err => console.error('Error fetching graph:', err));
 
     // 2. Fetch top architectural hubs for default overview
-    fetch('/api/graph/hubs?top_k=25')
+    fetch(apiUrl('/api/graph/hubs?top_k=25'))
       .then(res => res.json())
       .then(data => {
         if (data && data.hubs && data.hubs.length > 0) {
@@ -102,7 +103,7 @@ export default function DependencyGraphView() {
 
     try {
       const res = await fetch(
-        `/api/graph/path-trace?source=${encodeURIComponent(pathSource.trim())}&target=${encodeURIComponent(pathTarget.trim())}`
+        apiUrl(`/api/graph/path-trace?source=${encodeURIComponent(pathSource.trim())}&target=${encodeURIComponent(pathTarget.trim())}`)
       );
       const data = await res.json();
 
