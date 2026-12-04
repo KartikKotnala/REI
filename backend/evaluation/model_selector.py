@@ -20,22 +20,105 @@ from backend.architectures.ollama_client import ollama_client
 
 logger = logging.getLogger(__name__)
 
+# Saaty's Random Index (RI) lookup table for AHP consistency calculation (n=4 -> RI=0.90)
+SAATY_RANDOM_INDEX = {1: 0.0, 2: 0.0, 3: 0.58, 4: 0.90, 5: 1.12, 6: 1.24}
+
+
+def compute_ahp_priority_vector(
+    matrix: List[List[float]],
+    criteria_names: List[str]
+) -> Dict[str, Any]:
+    """
+    Computes normalized criteria weights, maximum eigenvalue (lambda_max),
+    Consistency Index (CI), and Consistency Ratio (CR) via Saaty's
+    Analytic Hierarchy Process (AHP).
+
+    CR < 0.10 validates mathematical consistency of pairwise judgments.
+    """
+    n = len(matrix)
+    geometric_means = []
+    for row in matrix:
+        prod = 1.0
+        for val in row:
+            prod *= val
+        geometric_means.append(prod ** (1.0 / n))
+
+    sum_gm = sum(geometric_means)
+    weights = [round(gm / sum_gm, 4) for gm in geometric_means]
+    diff = round(1.0 - sum(weights), 4)
+    if diff != 0:
+        weights[0] = round(weights[0] + diff, 4)
+
+    aw = []
+    for i in range(n):
+        row_sum = sum(matrix[i][j] * weights[j] for j in range(n))
+        aw.append(row_sum)
+
+    lambdas = [aw[i] / weights[i] for i in range(n) if weights[i] > 0]
+    lambda_max = sum(lambdas) / len(lambdas) if lambdas else float(n)
+
+    ci = (lambda_max - n) / (n - 1) if n > 1 else 0.0
+    ri = SAATY_RANDOM_INDEX.get(n, 0.90)
+    cr = round(ci / ri, 4) if ri > 0 else 0.0
+
+    weight_dict = {name: weights[i] for i, name in enumerate(criteria_names)}
+
+    return {
+        "weights": weight_dict,
+        "lambda_max": round(lambda_max, 4),
+        "consistency_index": round(ci, 4),
+        "consistency_ratio": cr,
+        "is_consistent": cr < 0.10,
+        "pairwise_matrix": matrix,
+    }
+
+
+AHP_CRITERIA = ["f1", "ndcg", "grounding", "efficiency"]
+
+AHP_MATRICES = {
+    "BALANCED": [
+        [1.0, 2.0, 2.0, 3.0],
+        [0.5, 1.0, 1.0, 2.0],
+        [0.5, 1.0, 1.0, 2.0],
+        [1.0 / 3.0, 0.5, 0.5, 1.0],
+    ],
+    "SAFETY_CRITICAL": [
+        [1.0, 1.5, 1.5, 5.0],
+        [1.0 / 1.5, 1.0, 1.0, 4.0],
+        [1.0 / 1.5, 1.0, 1.0, 4.0],
+        [1.0 / 5.0, 0.25, 0.25, 1.0],
+    ],
+    "LOW_LATENCY_CICD": [
+        [1.0, 1.5, 1.5, 1.0 / 3.0],
+        [1.0 / 1.5, 1.0, 1.0, 0.25],
+        [1.0 / 1.5, 1.0, 1.0, 0.25],
+        [3.0, 4.0, 4.0, 1.0],
+    ],
+}
+
+_BALANCED_AHP = compute_ahp_priority_vector(AHP_MATRICES["BALANCED"], AHP_CRITERIA)
+_SAFETY_AHP = compute_ahp_priority_vector(AHP_MATRICES["SAFETY_CRITICAL"], AHP_CRITERIA)
+_CICD_AHP = compute_ahp_priority_vector(AHP_MATRICES["LOW_LATENCY_CICD"], AHP_CRITERIA)
+
 SELECTION_PROFILES = {
     "BALANCED": {
-        "name": "Balanced Production",
-        "description": "Harmonious trade-off between precision, ranking quality, grounding, and inference speed.",
-        "weights": {"f1": 0.35, "ndcg": 0.25, "grounding": 0.25, "efficiency": 0.15}
+        "name": "Balanced Production (AHP-Derived)",
+        "description": f"Harmonious trade-off derived via Saaty's AHP (CR = {_BALANCED_AHP['consistency_ratio']} < 0.10).",
+        "weights": _BALANCED_AHP["weights"],
+        "ahp_audit": _BALANCED_AHP,
     },
     "SAFETY_CRITICAL": {
-        "name": "Safety-Critical & Deep Audit",
-        "description": "Strictly prioritizes zero hallucinations and high recall over inference speed.",
-        "weights": {"f1": 0.45, "ndcg": 0.30, "grounding": 0.25, "efficiency": 0.00}
+        "name": "Safety-Critical & Deep Audit (AHP-Derived)",
+        "description": f"Strictly prioritizes grounding & F1 over speed (CR = {_SAFETY_AHP['consistency_ratio']} < 0.10).",
+        "weights": _SAFETY_AHP["weights"],
+        "ahp_audit": _SAFETY_AHP,
     },
     "LOW_LATENCY_CICD": {
-        "name": "Real-Time CI/CD Pre-Commit",
-        "description": "Optimized for sub-200ms PR gating with lightweight sub-2B models.",
-        "weights": {"f1": 0.20, "ndcg": 0.15, "grounding": 0.15, "efficiency": 0.50}
-    }
+        "name": "Real-Time CI/CD Pre-Commit (AHP-Derived)",
+        "description": f"Prioritizes sub-200ms PR gating with lightweight sub-2B models (CR = {_CICD_AHP['consistency_ratio']} < 0.10).",
+        "weights": _CICD_AHP["weights"],
+        "ahp_audit": _CICD_AHP,
+    },
 }
 
 
@@ -261,6 +344,7 @@ class ModelSelectionEngine:
             "recommended_model": winner,
             "ranked_scorecards": scorecards,
             "selection_criteria_weights": weights,
+            "ahp_audit": profile.get("ahp_audit"),
         }
 
     def apply_model(self, model_id: str) -> Dict[str, Any]:

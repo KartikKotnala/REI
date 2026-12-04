@@ -25,6 +25,7 @@ from backend.evaluation.git_dataset_builder import GitDatasetBuilder
 from backend.evaluation.alpha_tuner import validate_dynamic_vs_fixed_alpha
 from backend.architectures.threshold_config import get_threshold_policy_summary
 from backend.evaluation.model_selector import ModelSelectionEngine, SELECTION_PROFILES
+from backend.evaluation.threshold_calibrator import DecisionThresholdCalibrator
 from backend.evaluation.eval_metrics import evaluate_architecture_performance, compute_prediction_quality
 from backend.evaluation.comprehensive_eval import run_comprehensive_evaluation
 from backend.evaluation.vector_ablation import run_full_vector_ablation_suite
@@ -555,6 +556,16 @@ def run_benchmark_evaluation():
 def get_eval_thresholds():
     """Returns central impact score thresholds, CI/CD gate rules, and fallback budgets."""
     return get_threshold_policy_summary()
+
+
+@app.get("/api/eval/threshold-calibration")
+def get_threshold_calibration():
+    """
+    Runs ROC / Youden's J and asymmetric cost-loss optimization (C_fn = 5 * C_fp)
+    to empirically justify safe and critical decision thresholds.
+    """
+    calibrator = DecisionThresholdCalibrator(simulator=simulator)
+    return calibrator.run_calibration()
 
 
 @app.get("/api/eval/git-dataset")

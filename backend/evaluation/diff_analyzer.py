@@ -299,7 +299,7 @@ def format_markdown_report(analysis: Dict[str, Any]) -> str:
         "## REI Change-Impact Analysis Report",
         "",
         f"- **Refs**: `{analysis.get('base_ref', '')}` → `{analysis.get('head_ref', '')}`",
-        f"- **CI/CD Gate**: `{gate_status}`",
+        f"- **CI/CD Gate**: `{gate_status}` | **Blast Radius Index (BRI)**: `{gate.get('blast_radius_index', 0.0)}/100`",
         f"- **Index Mode**: `{idx_stats.get('mode', 'FULL_INDEX')}` "
         f"(re-indexed `{idx_stats.get('files_reindexed', 0)}` file(s) in `{idx_stats.get('reindex_time_ms', 0)} ms`)",
         f"- **Changed Symbols Mapped**: `{len(changed_syms)}` | **Analysis Latency**: `{analysis.get('execution_time_ms', 0)} ms`",
@@ -342,6 +342,60 @@ def format_markdown_report(analysis: Dict[str, Any]) -> str:
         lines.append("")
 
     return "\n".join(lines)
+
+
+def generate_sarif_report(analysis: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Generates an OASIS SARIF 2.1.0 report from analyze_git_diff() output
+    for native GitHub Code Scanning / Security tab integration.
+    """
+    impacts = analysis.get("impacted_files", [])
+    results: List[Dict[str, Any]] = []
+
+    for imp in impacts:
+        sev = str(imp.get("severity", "LOW")).upper()
+        level = "error" if sev == "HIGH" else "warning" if sev == "MEDIUM" else "note"
+        rule_id = f"REI-{imp.get('impact_type', 'IMPACT')}"
+        results.append({
+            "ruleId": rule_id,
+            "level": level,
+            "message": {
+                "text": (
+                    f"Impacted symbol '{imp.get('symbol_name') or imp.get('entity_id')}' "
+                    f"(score={float(imp.get('impact_score', 0.0)):.3f}, severity={sev}): "
+                    f"{imp.get('why_impacted', 'Detected dependency impact')}"
+                )
+            },
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {
+                            "uri": (imp.get("file_path") or "unknown.py").replace("\\", "/")
+                        }
+                    }
+                }
+            ],
+        })
+
+    return {
+        "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "Repository Evolution Intelligence (REI)",
+                        "version": "1.0.0",
+                        "rules": [
+                            {"id": "REI-CALLS", "shortDescription": {"text": "Direct Call-Graph Impact"}},
+                            {"id": "REI-INDIRECT_DEPENDENCY", "shortDescription": {"text": "Semantic Vector Similarity Impact"}},
+                        ],
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
 
 
 def analyze_git_diff(
@@ -500,6 +554,7 @@ def analyze_git_diff(
         change_input=primary_change,
         predicted_impacts=all_raw_impacts,
         co_changed_files=changed_files,
+        total_repo_nodes=len(sim.nx_graph.nodes) if sim.nx_graph else 100,
     )
 
     # 7. Prioritized Test Selection

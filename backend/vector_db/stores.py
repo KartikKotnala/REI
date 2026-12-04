@@ -632,6 +632,18 @@ class ChromaVectorStore(VectorStore):
             "index_size_bytes": _directory_size_bytes(self.persist_dir),
         }
 
+    def close(self) -> None:
+        """Closes underlying SQLite/Chroma connections so temporary dirs can be removed on Windows."""
+        if getattr(self, "_conn", None) is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def __del__(self):
+        self.close()
+
 
 def create_vector_store(
     backend_name: str = "tfidf",

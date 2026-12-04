@@ -12,7 +12,11 @@ import json
 import sys
 from typing import List, Optional
 
-from backend.evaluation.diff_analyzer import analyze_git_diff, format_markdown_report
+from backend.evaluation.diff_analyzer import (
+    analyze_git_diff,
+    format_markdown_report,
+    generate_sarif_report,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,11 +62,12 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument(
         "--format",
         default="markdown",
-        choices=["markdown", "json", "tests"],
+        choices=["markdown", "json", "tests", "sarif"],
         help="Primary stdout format (default: markdown).",
     )
     analyze.add_argument("--markdown-out", default=None, help="Optional file path to write Markdown report.")
     analyze.add_argument("--json-out", default=None, help="Optional file path to write JSON report.")
+    analyze.add_argument("--sarif-out", default=None, help="Optional file path to write SARIF 2.1.0 report.")
     analyze.add_argument(
         "--tests-only",
         action="store_true",
@@ -126,10 +131,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump(analysis, f, indent=2)
 
+    sarif_report = None
+    if args.sarif_out or args.format == "sarif":
+        sarif_report = generate_sarif_report(analysis)
+    if args.sarif_out and sarif_report is not None:
+        with open(args.sarif_out, "w", encoding="utf-8") as f:
+            json.dump(sarif_report, f, indent=2)
+
     if args.tests_only or args.format == "tests":
         print(" ".join(analysis.get("recommended_test_files", [])))
     elif args.format == "json":
         print(json.dumps(analysis, indent=2))
+    elif args.format == "sarif":
+        print(json.dumps(sarif_report, indent=2))
     else:
         print(markdown_text)
 

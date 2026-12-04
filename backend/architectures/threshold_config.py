@@ -90,17 +90,53 @@ FALLBACK_BUDGET_CONFIG = FallbackBudgetConfig()
 
 
 def get_current_process_ram_mb() -> float:
-    """Returns current process peak RSS memory in megabytes (OS-aware)."""
-    if resource is None:
-        return 0.0
-    try:
-        usage = resource.getrusage(resource.RUSAGE_SELF)
-        # macOS reports ru_maxrss in bytes; Linux reports in kilobytes
-        if sys.platform == "darwin":
-            return round(usage.ru_maxrss / (1024.0 * 1024.0), 2)
-        return round(usage.ru_maxrss / 1024.0, 2)
-    except Exception:
-        return 0.0
+    """Returns current process peak/working-set RSS memory in megabytes (OS-aware)."""
+    if resource is not None:
+        try:
+            usage = resource.getrusage(resource.RUSAGE_SELF)
+            # macOS reports ru_maxrss in bytes; Linux reports in kilobytes
+            if sys.platform == "darwin":
+                return round(usage.ru_maxrss / (1024.0 * 1024.0), 2)
+            return round(usage.ru_maxrss / 1024.0, 2)
+        except Exception:
+            pass
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.K32GetProcessMemoryInfo.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+                wintypes.DWORD,
+            ]
+            k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+
+            counters = PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+            if k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                return round(counters.WorkingSetSize / (1024.0 * 1024.0), 2)
+        except Exception:
+            pass
+
+    return 0.0
 
 
 def classify_impact_severity(
@@ -181,11 +217,66 @@ def _is_public_symbol(symbol_name: str) -> bool:
     return bool(leaf) and not leaf.startswith("_")
 
 
+def calculate_blast_radius_index(
+    predicted_impacts: List[Any],
+    total_repo_nodes: int = 100,
+) -> Dict[str, Any]:
+    """
+    Computes Blast Radius Index (BRI in [0, 100]) quantifying systemic ripple spread
+    across direct callers, transitive dependencies, and exposed endpoints.
+    """
+    if not predicted_impacts:
+        return {
+            "blast_radius_index": 0.0,
+            "direct_count": 0,
+            "transitive_count": 0,
+            "affected_endpoints": [],
+        }
+
+    total_nodes = max(1, total_repo_nodes)
+    direct_count = 0
+    transitive_count = 0
+    affected_endpoints: List[str] = []
+
+    for imp in predicted_impacts:
+        if isinstance(imp, dict):
+            eid = imp.get("entity_id", "")
+            etype = str(imp.get("type", "")).lower()
+            itype = str(imp.get("impact_type", "")).upper()
+            g_score = float(imp.get("graph_score", 0.0))
+        else:
+            eid = getattr(imp, "entity_id", "")
+            etype = str(getattr(imp, "type", "")).lower()
+            itype = str(getattr(imp, "impact_type", "")).upper()
+            g_score = float(getattr(imp, "graph_score", 0.0))
+
+        if g_score > 0 or any(k in itype for k in ("CALLS", "DEFINES", "DIRECT", "IMPORTS")):
+            direct_count += 1
+        else:
+            transitive_count += 1
+
+        if etype in ("endpoint", "route", "http_calls") or "route" in eid.lower():
+            affected_endpoints.append(eid)
+
+    direct_ratio = min(1.0, direct_count / max(1.0, total_nodes * 0.10))
+    trans_ratio = min(1.0, transitive_count / max(1.0, total_nodes * 0.25))
+    api_ratio = min(1.0, len(affected_endpoints) / 3.0)
+
+    bri = 100.0 * (0.45 * direct_ratio + 0.35 * trans_ratio + 0.20 * api_ratio)
+    return {
+        "blast_radius_index": round(min(100.0, max(0.0, bri)), 1),
+        "direct_count": direct_count,
+        "transitive_count": transitive_count,
+        "affected_endpoints": affected_endpoints,
+    }
+
+
 def evaluate_cicd_gate(
     change_input: Any,
     predicted_impacts: List[Any],
     co_changed_files: Optional[List[str]] = None,
     gate_config: CICDGateConfig = CICD_GATE_CONFIG,
+    total_repo_nodes: int = 100,
 ) -> Dict[str, Any]:
     """
     Evaluates actionable CI/CD gate status (PASS / WARN / FAIL_REQUIRE_REVIEW)
@@ -269,12 +360,18 @@ def evaluate_cicd_gate(
     if not reasons:
         reasons.append("No blocking public API breaks or untested HIGH-risk impacts detected.")
 
+    bri_metrics = calculate_blast_radius_index(predicted_impacts, total_repo_nodes=total_repo_nodes)
+
     return {
         "status": status,
         "reasons": reasons,
         "has_cochanged_tests": has_cochanged_tests,
         "high_risk_count": len(high_risk_impacts),
         "public_api_break_count": len(public_api_breaks),
+        "blast_radius_index": bri_metrics["blast_radius_index"],
+        "direct_dependencies_count": bri_metrics["direct_count"],
+        "transitive_dependencies_count": bri_metrics["transitive_count"],
+        "affected_endpoints": bri_metrics["affected_endpoints"],
         "high_risk_impacts": high_risk_impacts[:5],
         "public_api_breaks": public_api_breaks[:5],
         "thresholds": {

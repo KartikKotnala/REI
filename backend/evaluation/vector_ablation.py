@@ -150,6 +150,8 @@ def benchmark_vector_stores(
                     "process_ram_mb": ram_after,
                 }
             )
+            if hasattr(kb, "close"):
+                kb.close()
 
     return {
         "repo_label": repo_label,

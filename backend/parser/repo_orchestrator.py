@@ -118,20 +118,21 @@ class RepositoryOrchestrator:
         )
 
         for rel_path in tracked_files:
+            norm_path = rel_path.replace("\\", "/")
             full_path = os.path.join(repo_root, rel_path)
             is_vendor = any(
-                v in rel_path
-                for v in ["node_modules/", "vendor/", "dist/", ".cache/"]
+                v in norm_path
+                for v in ["node_modules/", "vendor/", "dist/", ".cache/", ".venv/", "site-packages/"]
             )
-            is_target = rel_path.endswith(target_exts)
 
-            # Skip reading content for large vendor directories unless they are target source files
-            if is_vendor and not is_target:
-                content = ""
-            else:
-                content = self.vcs_provider.get_file_content(
-                    repo_root, rel_path, ref=ref
-                )
+            # Skip vendor/dependency directories completely
+            if is_vendor:
+                continue
+
+            is_target = rel_path.endswith(target_exts)
+            content = self.vcs_provider.get_file_content(
+                repo_root, rel_path, ref=ref
+            )
 
             file_map[rel_path] = content
 

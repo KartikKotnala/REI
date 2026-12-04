@@ -41,6 +41,7 @@ export default function EvaluationDashboardView() {
   const [dynamicBenchmark, setDynamicBenchmark] = useState(null);
   const [alphaSweepData, setAlphaSweepData] = useState(null);
   const [sweepingAlpha, setSweepingAlpha] = useState(false);
+  const [thresholdCalibrationData, setThresholdCalibrationData] = useState(null);
   const [vectorAblationData, setVectorAblationData] = useState(null);
   const [runningVectorAblation, setRunningVectorAblation] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -154,12 +155,20 @@ export default function EvaluationDashboardView() {
       });
   };
 
+  const fetchThresholdCalibration = () => {
+    fetch(apiUrl('/api/eval/threshold-calibration'))
+      .then(res => res.json())
+      .then(d => setThresholdCalibrationData(d))
+      .catch(err => console.error(err));
+  };
+
   useEffect(() => {
     fetchDynamicBenchmark();
     runAutoModelSelection('BALANCED');
     fetchComprehensiveEval();
     fetchBenchmarkEval();
     fetchAlphaSweep();
+    fetchThresholdCalibration();
   }, []);
 
   const formatValue = (val, format) => {
@@ -330,31 +339,43 @@ export default function EvaluationDashboardView() {
 
             {/* Profile Formula Weights Details */}
             {autoSelectData?.selection_criteria_weights && (
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs font-mono bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
-                <div>
-                  <span className="text-slate-500">Weight Impact F1:</span>{' '}
-                  <span className="text-indigo-300 font-bold">
-                    {(autoSelectData.selection_criteria_weights.f1 * 100).toFixed(0)}%
-                  </span>
+              <div className="space-y-2 bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs font-mono">
+                  <div>
+                    <span className="text-slate-500">Weight Impact F1:</span>{' '}
+                    <span className="text-indigo-300 font-bold">
+                      {(autoSelectData.selection_criteria_weights.f1 * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Weight NDCG@5:</span>{' '}
+                    <span className="text-indigo-300 font-bold">
+                      {(autoSelectData.selection_criteria_weights.ndcg * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Weight Grounding:</span>{' '}
+                    <span className="text-indigo-300 font-bold">
+                      {(autoSelectData.selection_criteria_weights.grounding * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Weight Efficiency:</span>{' '}
+                    <span className="text-indigo-300 font-bold">
+                      {(autoSelectData.selection_criteria_weights.efficiency * 100).toFixed(1)}%
+                    </span>
+                  </div>
                 </div>
-                <div>
-                  <span className="text-slate-500">Weight NDCG@5:</span>{' '}
-                  <span className="text-indigo-300 font-bold">
-                    {(autoSelectData.selection_criteria_weights.ndcg * 100).toFixed(0)}%
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-500">Weight Grounding:</span>{' '}
-                  <span className="text-indigo-300 font-bold">
-                    {(autoSelectData.selection_criteria_weights.grounding * 100).toFixed(0)}%
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-500">Weight Efficiency:</span>{' '}
-                  <span className="text-indigo-300 font-bold">
-                    {(autoSelectData.selection_criteria_weights.efficiency * 100).toFixed(0)}%
-                  </span>
-                </div>
+                {autoSelectData?.ahp_audit && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/60 text-[11px] font-mono">
+                    <span className="text-slate-400">
+                      Method: <span className="text-slate-200">Saaty&apos;s Analytic Hierarchy Process (AHP)</span> &bull; &lambda;<sub>max</sub> = {autoSelectData.ahp_audit.lambda_max}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/30">
+                      CR = {autoSelectData.ahp_audit.consistency_ratio} &lt; 0.10 ({autoSelectData.ahp_audit.is_consistent ? 'Consistent' : 'Review'})
+                    </span>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -737,6 +758,25 @@ export default function EvaluationDashboardView() {
                   <div className="text-slate-400">RAM Budget: {comprehensiveData.threshold_policy.fallback_budget_policy.max_ram_budget_mb} MB</div>
                 </div>
               </div>
+
+              {thresholdCalibrationData?.calibrated_thresholds && (
+                <div className="bg-slate-950 border border-slate-800 p-4 rounded-lg text-xs font-mono flex flex-col md:flex-row md:items-center justify-between gap-2">
+                  <div>
+                    <span className="text-emerald-300 font-bold">Empirical ROC &amp; Cost-Loss Audit:</span>{' '}
+                    <span className="text-slate-300">
+                      {thresholdCalibrationData.methodology} (C<sub>fn</sub>/C<sub>fp</sub> = {thresholdCalibrationData.cost_loss_fn_ratio}x)
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="text-slate-400">
+                      Calibrated &theta;<sub>low</sub> = <span className="text-emerald-400 font-bold">{thresholdCalibrationData.calibrated_thresholds.theta_low_safe}</span>
+                    </span>
+                    <span className="text-slate-400">
+                      Calibrated &theta;<sub>high</sub> = <span className="text-amber-400 font-bold">{thresholdCalibrationData.calibrated_thresholds.theta_high_critical}</span>
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

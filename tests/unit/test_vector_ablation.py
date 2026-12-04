@@ -113,7 +113,9 @@ class TestInterfacesAndFactories(unittest.TestCase):
         self.assertIsInstance(create_vector_store("tfidf"), TFIDFVectorStore)
         self.assertIsInstance(create_vector_store("faiss"), FAISSVectorStore)
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertIsInstance(create_vector_store("chromadb", persist_dir=tmp), ChromaVectorStore)
+            chroma_store = create_vector_store("chromadb", persist_dir=tmp)
+            self.assertIsInstance(chroma_store, ChromaVectorStore)
+            chroma_store.close()
         self.assertIsInstance(create_embedder("tfidf"), TFIDFEmbedder)
         self.assertIsInstance(create_embedder("jina_v2_base_code"), JinaCodeEmbedder)
         self.assertIsInstance(create_embedder("minilm"), LightweightDenseEmbedder)
@@ -197,8 +199,10 @@ class TestVectorStoresAndPersistence(unittest.TestCase):
             self.assertEqual(hits_sha[0]["id"], "mod.register")
 
             # Persistence across instance re-open
+            store.close()
             reopened = ChromaVectorStore(persist_dir=tmp, collection_name="test_col")
             self.assertEqual(reopened.count(), 2)
+            reopened.close()
 
 
 class TestChunkersAndKnowledgeBase(unittest.TestCase):
@@ -253,6 +257,7 @@ class TestChunkersAndKnowledgeBase(unittest.TestCase):
             )
             self.assertEqual(up["upserted"], 1)
             self.assertEqual(kb.get_stats()["chunk_count"], 4)
+            kb.close()
 
 
 class TestVectorAblationSuite(unittest.TestCase):

@@ -17,6 +17,14 @@ class TestModelSelector(unittest.TestCase):
             total = sum(weights.values())
             self.assertAlmostEqual(total, 1.0, places=4, msg=f"Profile {key} weights do not sum to 1")
 
+    def test_ahp_consistency_ratio_valid(self):
+        """Verifies that all AHP comparison matrices satisfy Saaty's CR < 0.10 consistency threshold."""
+        for key, profile in SELECTION_PROFILES.items():
+            audit = profile.get("ahp_audit")
+            self.assertIsNotNone(audit, f"Profile {key} missing AHP audit")
+            self.assertTrue(audit["is_consistent"], f"Profile {key} failed AHP consistency check")
+            self.assertLess(audit["consistency_ratio"], 0.10, f"Profile {key} CR exceeds 0.10")
+
     def test_candidate_models_discovery(self):
         parser_data = {"entities": [{"id": "pkg.foo", "name": "foo"}]}
         engine = ModelSelectionEngine(simulator=DummySimulator(), parser_data=parser_data)

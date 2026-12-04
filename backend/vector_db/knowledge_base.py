@@ -144,6 +144,10 @@ class VectorKnowledgeBase:
             "index_size_bytes": store_stats.get("index_size_bytes", 0),
         }
 
+    def close(self) -> None:
+        if hasattr(self.vector_store, "close"):
+            self.vector_store.close()
+
 
 def build_vector_kb(
     parser_data: Optional[Dict[str, Any]] = None,
